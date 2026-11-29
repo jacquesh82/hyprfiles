@@ -1,0 +1,132 @@
+mod app;
+mod backend;
+mod backup;
+mod browser;
+mod cli;
+mod config;
+mod dbus;
+mod desktop;
+mod filename;
+mod fs;
+mod ipc;
+mod keyring;
+mod locale;
+mod metadata;
+mod model;
+mod network;
+mod occupancy;
+mod operations;
+mod plugins;
+mod preview;
+mod theme;
+mod tour;
+mod udisks;
+mod ui;
+mod watch;
+
+fn main() -> std::process::ExitCode {
+    let roots = config::Roots::new();
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let detach = arguments.first().is_some_and(|arg| arg == "--detach");
+    if detach {
+        arguments.remove(0);
+    }
+    let request = match cli::parse(arguments.clone(), &roots) {
+        Ok(cli::Cli::Run(request)) => request,
+        Ok(cli::Cli::Print(message)) => {
+            println!("{message}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    if detach {
+        use std::process::{Command, Stdio};
+        let result = (|| -> std::io::Result<_> {
+            let executable = std::env::current_exe()?;
+            std::fs::create_dir_all(&roots.state)?;
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(roots.state.join("launch.log"))?;
+            Command::new("setsid")
+                .args(["-f", "--"])
+                .arg(executable)
+                .args(&arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(log)
+                .status()
+        })();
+        return match result {
+            Ok(status) if status.success() => std::process::ExitCode::SUCCESS,
+            Ok(status) => {
+                eprintln!("hyprdesk-scout: {status}");
+                std::process::ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("hyprdesk-scout: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    let server = match ipc::start(&request) {
+        Ok(ipc::Endpoint::Forwarded) => return std::process::ExitCode::SUCCESS,
+        Ok(ipc::Endpoint::Server(server)) => Some(server),
+        Ok(ipc::Endpoint::Disabled) => None,
+        Err(error) => {
+            eprintln!("hyprdesk-scout · IPC: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let result = iced::daemon(
+        move || app::App::boot(roots.clone(), request.clone(), server.clone()),
+        app::App::update,
+        app::App::view,
+    )
+    .title(app::App::title)
+    .theme(app::App::theme)
+    .subscription(app::App::subscription)
+    .executor::<Executor>()
+    .font(include_bytes!("../../../assets/fonts/mindlog/Mindlog-Regular.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/mindlog/Mindlog-SemiBold.ttf").as_slice())
+    .default_font(iced::Font::with_name("Mindlog"))
+    .run();
+    if let Err(error) = result {
+        eprintln!("hyprdesk-scout: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+struct Executor(tokio::runtime::Runtime);
+
+impl iced::Executor for Executor {
+    fn new() -> std::io::Result<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_name("hyprfiles-worker")
+            .enable_all()
+            .build()
+            .map(Self)
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.0.spawn(future));
+    }
+
+    fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self.0.enter();
+        f()
+    }
+
+    fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+}
+
+#[cfg(test)]
+mod tests;

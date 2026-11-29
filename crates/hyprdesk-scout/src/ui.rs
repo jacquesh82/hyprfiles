@@ -1,0 +1,2808 @@
+use crate::{
+    app::{
+        App, Message, column_scroll_id, film_id, input_id, location_label, palette_actions,
+        scroll_id, thumb_edge,
+    },
+    browser::{
+        Action, Browser, Dialog, FILM_PITCH, Look, Route, Slot, Tab, TextCommand, grid_columns,
+        grid_pitch, list_pitch, visible,
+    },
+    config::Appearance,
+    filename::Filename,
+    locale::Lang,
+    model::{
+        Entry, Kind, Mode, Place, Sort, byte_size, date, decode_path, display_name, valid_name,
+    },
+    operations::{Collision, Operation},
+    plugins::{Protocol, SearchBackend},
+    preview::{self, Preview},
+    theme::{Design, fill, mix},
+};
+use iced::{
+    Alignment, Border, Color, ContentFit, Element, Fill, Radians, Rotation, alignment,
+    widget::{
+        self, Space, button, column, container, mouse_area, opaque, row, scrollable, sensor,
+        slider, stack, svg, text, text_input, toggler, tooltip,
+    },
+    window,
+};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
+
+pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
+    let ui = Ui {
+        app,
+        id,
+        design: app.design,
+        lang: app.lang,
+    };
+    if let Some(browser) = app.browsers.get(&id) {
+        ui.browser(browser)
+    } else if let Some(look) = app.looks.get(&id) {
+        ui.quicklook(look)
+    } else {
+        Space::new().into()
+    }
+}
+
+type El<'a> = Element<'a, Message>;
+
+#[derive(Clone, Copy)]
+struct Ui<'a> {
+    app: &'a App,
+    id: window::Id,
+    design: Design,
+    lang: Lang,
+}
+
+impl<'a> Ui<'a> {
+    fn act(self, action: Action) -> Message {
+        Message::Act(self.id, action)
+    }
+
+    fn tr_label(self, label: &'static str) -> &'static str {
+        self.lang.get(label)
+    }
+
+    fn size(self) -> f32 {
+        self.design.typography.body_size
+    }
+
+    fn caption(self, value: impl widget::text::IntoFragment<'a>) -> widget::Text<'a> {
+        text(value)
+            .size(self.design.typography.caption_size)
+            .font(self.design.typography.body)
+            .color(self.design.muted)
+    }
+
+    fn body(self, value: impl widget::text::IntoFragment<'a>) -> widget::Text<'a> {
+        text(value)
+            .size(self.size())
+            .font(self.design.typography.body)
+            .color(self.design.ink)
+    }
+
+    fn heading(self, value: impl widget::text::IntoFragment<'a>) -> widget::Text<'a> {
+        self.body(value)
+            .size(self.design.typography.title_size)
+            .font(self.design.typography.title)
+    }
+
+    fn panel(
+        self,
+        content: impl Into<El<'a>>,
+        background: Color,
+        radius: f32,
+    ) -> widget::Container<'a, Message> {
+        let design = self.design;
+        container(content).style(move |_| container::Style {
+            background: fill(background),
+            border: design.border(radius),
+            text_color: Some(design.ink),
+            ..Default::default()
+        })
+    }
+
+    fn rule(self) -> El<'a> {
+        let line = self.design.line;
+        container(Space::new())
+            .height(1)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: fill(line),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn button(
+        self,
+        content: impl Into<El<'a>>,
+        action: Option<Action>,
+        selected: bool,
+    ) -> widget::Button<'a, Message> {
+        let d = self.design;
+        button(content)
+            .on_press_maybe(action.map(|action| self.act(action)))
+            .padding([5, 8])
+            .style(move |_, status| {
+                let (background, border, text) = match status {
+                    button::Status::Disabled => (None, Color::TRANSPARENT, d.muted),
+                    button::Status::Pressed => (fill(d.selection), d.accent, d.ink),
+                    button::Status::Hovered => (fill(mix(d.raised, d.accent, 0.13)), d.line, d.ink),
+                    _ if selected => (fill(d.selection), mix(d.line, d.accent, 0.52), d.ink),
+                    _ => (None, Color::TRANSPARENT, d.ink),
+                };
+                button::Style {
+                    background,
+                    text_color: text,
+                    border: Border {
+                        color: border,
+                        width: 1.,
+                        radius: 7.0.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+    }
+
+    fn control(self, label: &'static str, action: Action) -> widget::Button<'a, Message> {
+        self.button(
+            text(self.tr_label(label)).size(self.size()),
+            Some(action),
+            false,
+        )
+    }
+
+    fn glyph(
+        self,
+        name: &'static str,
+        action: Option<Action>,
+        hint: &'static str,
+        selected: bool,
+    ) -> El<'a> {
+        let color = if action.is_none() {
+            self.design.muted
+        } else if selected {
+            self.design.accent
+        } else {
+            self.design.ink
+        };
+        let button = self
+            .button(glyph(name, 17., color), action, selected)
+            .width(34)
+            .height(33);
+        tooltip(
+            button,
+            self.panel(
+                self.body(self.tr_label(hint)).size(12),
+                self.design.raised,
+                7.,
+            )
+            .padding([5, 8]),
+            tooltip::Position::Bottom,
+        )
+        .gap(6)
+        .into()
+    }
+
+    fn browser(self, browser: &'a Browser) -> El<'a> {
+        let toolbar = self.toolbar(browser);
+        let mut panes = row![].height(Fill).spacing(8);
+        if self.app.settings.sidebar && browser.size.width >= 700. {
+            panes = panes.push(self.sidebar(browser));
+        }
+        for (index, pane) in browser.panes.iter().enumerate() {
+            let tab = pane.tab();
+            let content = column![
+                self.pane_header(browser, index, tab),
+                self.rule(),
+                self.content(tab),
+            ]
+            .height(Fill)
+            .width(Fill);
+            panes = panes.push(
+                self.panel(content, self.design.surface, 11.)
+                    .clip(true)
+                    .width(Fill)
+                    .height(Fill),
+            );
+        }
+        if self.app.settings.inspector && browser.size.width >= 950. {
+            panes = panes.push(
+                self.panel(
+                    self.inspector(browser.tab(), false),
+                    self.design.surface,
+                    11.,
+                )
+                .width(self.app.settings.inspector_width)
+                .height(Fill)
+                .padding(13),
+            );
+        }
+        let mut body = column![toolbar].width(Fill).height(Fill).spacing(8);
+        if browser.path_input.is_some() || (browser.show_search && browser.size.width < 850.) {
+            body = body.push(self.inline_input(browser));
+        }
+        body = body.push(panes).push(self.footer(browser));
+        let base = container(body).padding([9, 10]).width(Fill).height(Fill);
+        if let Some(dialog) = &browser.dialog {
+            let darken = Color {
+                a: if self.design.dark { 0.59 } else { 0.33 },
+                ..self.design.background
+            };
+            let card = self.dialog(browser, dialog);
+            let shell = container(card)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(18)
+                .style(move |_| container::Style {
+                    background: fill(darken),
+                    ..Default::default()
+                });
+            stack![base, opaque(shell)].into()
+        } else {
+            base.into()
+        }
+    }
+
+    fn toolbar(self, browser: &'a Browser) -> El<'a> {
+        let tab = browser.tab();
+        let navigation = row![
+            self.glyph(
+                "left",
+                (!tab.back.is_empty()).then_some(Action::Back),
+                "Back",
+                false
+            ),
+            self.glyph(
+                "right",
+                (!tab.forward.is_empty()).then_some(Action::Forward),
+                "Forward",
+                false
+            ),
+            self.glyph("up", Some(Action::Parent), "Parent folder", false),
+        ]
+        .spacing(2);
+        let mut modes = row![].spacing(2);
+        for (mode, name, hint) in [
+            (Mode::Icons, "grid", "Icons"),
+            (Mode::List, "list", "List"),
+            (Mode::Columns, "columns", "Columns"),
+            (Mode::Gallery, "gallery", "Gallery"),
+        ] {
+            modes = modes.push(self.glyph(name, Some(Action::Mode(mode)), hint, tab.mode == mode));
+        }
+        let modes = self.panel(modes, self.design.background, 9.).padding(2);
+        let mut tools = row![navigation, modes]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if browser.size.width >= 800. {
+            tools = tools.push(self.glyph(
+                "split",
+                Some(Action::Split),
+                "Split view",
+                browser.panes.len() > 1,
+            ));
+        }
+        tools = tools.push(Space::new().width(Fill));
+        if browser.size.width >= 850. {
+            tools = tools.push(self.search(browser).width(235));
+        } else {
+            tools = tools.push(self.glyph(
+                "search",
+                Some(Action::FocusSearch),
+                "Search",
+                browser.show_search,
+            ));
+        }
+        if browser.size.width >= 705. {
+            tools = tools
+                .push(self.glyph(
+                    "sidebar",
+                    Some(Action::Sidebar),
+                    "Show sidebar",
+                    self.app.settings.sidebar,
+                ))
+                .push(self.glyph(
+                    "info",
+                    Some(Action::Inspector),
+                    "Show inspector",
+                    self.app.settings.inspector,
+                ));
+        }
+        tools = tools
+            .push(self.glyph("plus", Some(Action::NewTab), "New tab", false))
+            .push(self.glyph("dots", Some(Action::Actions), "Actions", false));
+        self.panel(tools, self.design.surface, 11.)
+            .padding([5, 8])
+            .width(Fill)
+            .into()
+    }
+
+    fn search(self, browser: &'a Browser) -> widget::TextInput<'a, Message> {
+        text_input(
+            self.tr_label("Search filenames or enter a filter"),
+            &browser.search_input,
+        )
+        .id(input_id(self.id, "search"))
+        .on_input(move |value| self.act(Action::SearchInput(value)))
+        .on_submit(self.act(Action::SubmitSearch))
+        .padding([6, 9])
+        .size(self.size())
+    }
+
+    fn inline_input(self, browser: &'a Browser) -> El<'a> {
+        if let Some(value) = &browser.path_input {
+            row![
+                self.caption(self.tr_label("Path")),
+                text_input(self.tr_label("Edit path"), value)
+                    .id(input_id(self.id, "path"))
+                    .on_input(move |value| self.act(Action::PathInput(value)))
+                    .on_submit(self.act(Action::SubmitPath))
+                    .padding(7)
+                    .size(self.size()),
+                self.control("Open", Action::SubmitPath),
+                self.control("Cancel", Action::Dismiss),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                self.search(browser),
+                self.control("Search", Action::SubmitSearch)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    }
+
+    fn sidebar(self, browser: &'a Browser) -> El<'a> {
+        let tab = browser.tab();
+        let mut groups = column![].spacing(5);
+        groups = groups.push(self.group("Favorites", 0, browser.sidebar_sections[0]));
+        if browser.sidebar_sections[0] {
+            groups = groups.push(self.location(
+                self.tr_label("Home").into(),
+                "home",
+                Route::Local(self.app.roots.home.clone()),
+                tab,
+                None,
+            ));
+            for (key, path) in &self.app.user_dirs {
+                let icon = match key.as_str() {
+                    "DOWNLOAD" => "down",
+                    "PICTURES" => "gallery",
+                    "MUSIC" => "music",
+                    "VIDEOS" => "play",
+                    "DOCUMENTS" => "file",
+                    _ => "folder",
+                };
+                groups = groups.push(self.location(
+                    self.lang.user_dir(key).into(),
+                    icon,
+                    Route::Local(path.clone()),
+                    tab,
+                    None,
+                ));
+            }
+            for path in &self.app.settings.favorites {
+                let path = decode_path(path.clone());
+                groups = groups.push(self.location(
+                    display_name(&path),
+                    "star",
+                    Route::Local(path.clone()),
+                    tab,
+                    Some(Action::RemoveFavorite(path)),
+                ));
+            }
+            groups = groups.push(self.control("Add to favorites", Action::AddFavorite));
+        }
+        let plugins = &self.app.settings.plugins;
+        if !plugins.connections.is_empty()
+            || !plugins.network.is_empty()
+            || !self.app.mounts.is_empty()
+        {
+            groups = groups.push(self.group("Network", 4, browser.sidebar_sections[4]));
+            if browser.sidebar_sections[4] {
+                for profile in &plugins.connections {
+                    let path = self
+                        .app
+                        .mounts
+                        .iter()
+                        .find(|mount| mount.server.uri == profile.uri)
+                        .and_then(|mount| mount.path.as_deref());
+                    groups = groups.push(
+                        self.network_location(
+                            profile.display_label(),
+                            &profile.uri,
+                            (!self.app.network_busy())
+                                .then(|| Action::OpenSavedConnection(profile.uri.clone())),
+                            path,
+                            tab,
+                        ),
+                    );
+                }
+                for mount in &self.app.mounts {
+                    if let Some(path) = &mount.path
+                        && !plugins
+                            .connections
+                            .iter()
+                            .any(|profile| profile.uri == mount.server.uri)
+                    {
+                        groups = groups.push(self.network_location(
+                            mount.server.display_label(),
+                            &mount.server.uri,
+                            Some(Action::Navigate(Route::Local(path.clone()))),
+                            Some(path),
+                            tab,
+                        ));
+                    }
+                }
+                groups = groups.push(self.control("Manage connections", Action::Plugins));
+            }
+        }
+        if !self.app.removable_volumes.is_empty() {
+            groups = groups.push(self.group("Removable devices", 5, browser.sidebar_sections[5]));
+            if browser.sidebar_sections[5] {
+                for volume in &self.app.removable_volumes {
+                    groups = groups.push(self.removable_volume(volume, tab));
+                }
+            }
+        }
+        groups = groups.push(self.group("Locations", 1, browser.sidebar_sections[1]));
+        if browser.sidebar_sections[1] {
+            groups = groups
+                .push(self.location(
+                    self.tr_label("File system").into(),
+                    "disk",
+                    Route::Local(PathBuf::from("/")),
+                    tab,
+                    None,
+                ))
+                .push(self.location(
+                    self.tr_label("Trash").into(),
+                    "trash",
+                    Route::Trash,
+                    tab,
+                    None,
+                ));
+            for path in &self.app.volumes {
+                if self
+                    .app
+                    .removable_volumes
+                    .iter()
+                    .any(|volume| volume.mount_points.contains(path))
+                {
+                    continue;
+                }
+                groups = groups.push(self.location(
+                    display_name(path),
+                    "disk",
+                    Route::Local(path.clone()),
+                    tab,
+                    None,
+                ));
+            }
+        }
+        if !self.app.settings.smart.is_empty() {
+            groups = groups.push(self.group("Smart folders", 2, browser.sidebar_sections[2]));
+            if browser.sidebar_sections[2] {
+                for (index, saved) in self.app.settings.smart.iter().enumerate() {
+                    let route = Route::Search(
+                        decode_path(saved.root.clone()),
+                        saved.query.clone(),
+                        saved.backend,
+                    );
+                    groups = groups.push(self.location(
+                        saved.name.clone(),
+                        "search",
+                        route,
+                        tab,
+                        Some(Action::RemoveSearch(index)),
+                    ));
+                }
+            }
+        }
+        if !self.app.settings.tags.is_empty() {
+            groups = groups.push(self.group("Tags", 3, browser.sidebar_sections[3]));
+            if browser.sidebar_sections[3] {
+                for tag in &self.app.settings.tags {
+                    let color = tag_color(&tag.color, self.design.accent);
+                    let query = format!("tag:\"{}\"", tag.name);
+                    let route = Route::Search(
+                        self.app.roots.home.clone(),
+                        query.clone(),
+                        SearchBackend::Direct,
+                    );
+                    let active = matches!(tab.place(), Place::Search { query: current, .. } if *current == query);
+                    let item = self
+                        .button(
+                            row![
+                                self.body("●").color(color),
+                                one_line(tag.name.as_str(), self.size()).width(Fill)
+                            ]
+                            .spacing(9)
+                            .align_y(Alignment::Center),
+                            Some(Action::Navigate(route)),
+                            active,
+                        )
+                        .width(Fill);
+                    groups = groups.push(
+                        mouse_area(item)
+                            .on_right_press(self.act(Action::RenameTag(tag.id.clone()))),
+                    );
+                }
+            }
+        }
+        let rail = column![
+            scrollable(groups)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(4)
+                        .scroller_width(4)
+                        .spacing(4)
+                ))
+                .height(Fill)
+                .width(Fill),
+            self.rule(),
+            row![
+                self.glyph(
+                    "activity",
+                    Some(Action::Jobs),
+                    "Operations",
+                    self.app.jobs.iter().any(|job| job.outcome.is_none())
+                ),
+                self.control("Operations", Action::Jobs),
+                Space::new().width(Fill),
+                self.glyph("settings", Some(Action::Settings), "Settings", false),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .height(Fill)
+        .spacing(6);
+        self.panel(rail, self.design.background, 11.)
+            .padding(8)
+            .width(self.app.settings.sidebar_width)
+            .height(Fill)
+            .into()
+    }
+
+    fn group(self, title: &'static str, index: usize, open: bool) -> El<'a> {
+        self.button(
+            row![
+                self.caption(self.tr_label(title))
+                    .font(self.design.typography.title),
+                Space::new().width(Fill),
+                glyph(
+                    if open { "down" } else { "chevron" },
+                    12.,
+                    self.design.muted
+                ),
+            ]
+            .align_y(Alignment::Center),
+            Some(Action::Section(index)),
+            false,
+        )
+        .width(Fill)
+        .into()
+    }
+
+    fn network_location(
+        self,
+        label: String,
+        uri: &'a str,
+        action: Option<Action>,
+        mount: Option<&Path>,
+        tab: &Tab,
+    ) -> El<'a> {
+        let active = mount.is_some_and(|mount| {
+            tab.place()
+                .root()
+                .is_some_and(|path| path.starts_with(mount))
+        });
+        self.button(
+            row![self.location_icon("remote"), self.ellipsized(label, uri)]
+                .spacing(9)
+                .align_y(Alignment::Center),
+            action,
+            active,
+        )
+        .width(Fill)
+        .into()
+    }
+
+    fn removable_volume(self, volume: &'a crate::udisks::Volume, tab: &Tab) -> El<'a> {
+        let busy = self.app.volume_jobs.contains(&volume.id);
+        let mounted = !volume.mount_points.is_empty();
+        let active = tab.place().root().is_some_and(|path| {
+            volume
+                .mount_points
+                .iter()
+                .any(|mount| path.starts_with(mount))
+        });
+        let open = (!busy).then(|| Action::OpenVolume(volume.id.clone()));
+        let label = self.ellipsized(
+            volume.label.as_str(),
+            volume.device.to_str().unwrap_or(&volume.label),
+        );
+        let item = self
+            .button(
+                row![self.location_icon("usb"), label]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                open.clone(),
+                active,
+            )
+            .width(Fill);
+        let action = if mounted {
+            self.glyph(
+                "eject",
+                (!busy).then(|| Action::UnmountVolume(volume.id.clone())),
+                "Unmount",
+                false,
+            )
+        } else {
+            self.button(self.caption(self.tr_label("Mount")), open, false)
+                .into()
+        };
+        row![item, action]
+            .spacing(3)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn location_icon(self, glyph_name: &'static str) -> El<'a> {
+        let name = match glyph_name {
+            "home" => "user-home",
+            "folder" => "folder",
+            "trash" => "user-trash",
+            "disk" => "drive-harddisk",
+            "remote" => "folder-remote",
+            "usb" => "drive-removable-media-usb",
+            _ => "",
+        };
+        if let Some(handle) = self.app.desktop.icon(name) {
+            return widget::image(handle.clone())
+                .width(16)
+                .height(16)
+                .content_fit(ContentFit::Contain)
+                .into();
+        }
+        glyph(
+            if matches!(glyph_name, "remote" | "usb") {
+                "disk"
+            } else {
+                glyph_name
+            },
+            16.,
+            self.design.accent,
+        )
+    }
+
+    fn location(
+        self,
+        label: String,
+        icon: &'static str,
+        route: Route,
+        tab: &Tab,
+        remove: Option<Action>,
+    ) -> El<'a> {
+        let active = tab.place() == &Place::from(route.clone());
+        let main = self
+            .button(
+                row![self.location_icon(icon), one_line(label, self.size())]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                Some(Action::Navigate(route)),
+                active,
+            )
+            .width(Fill);
+        if let Some(remove) = remove {
+            row![
+                main,
+                self.glyph(
+                    "close",
+                    Some(remove.clone()),
+                    if matches!(remove, Action::RemoveSearch(_)) {
+                        "Remove saved search"
+                    } else {
+                        "Remove favorite"
+                    },
+                    false
+                )
+            ]
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            main.into()
+        }
+    }
+
+    fn pane_header(self, browser: &'a Browser, pane_index: usize, tab: &'a Tab) -> El<'a> {
+        let pane = &browser.panes[pane_index];
+        let label = location_label(tab.place(), &self.app.roots.home, self.lang);
+        let control = self.button(
+            self.heading(label).wrapping(text::Wrapping::None),
+            Some(Action::Pane(pane_index)),
+            browser.panes.len() == 2 && browser.active == pane_index,
+        );
+        let mut header = row![control, Space::new().width(Fill)];
+        if matches!(tab.place(), Place::Trash) {
+            header = header.push(self.button(
+                self.body(self.tr_label("Empty Trash")),
+                (!self.app.emptying_trash()).then_some(Action::EmptyTrash),
+                false,
+            ));
+        }
+        let header = header
+            .push(self.caption(match tab.place() {
+                Place::Search {
+                    backend: SearchBackend::Indexed,
+                    ..
+                } => self.tr_label("Hyprdesk index"),
+                Place::Search { .. } => self.tr_label("Direct search"),
+                _ => self.lang.mode(tab.mode),
+            }))
+            .align_y(Alignment::Center)
+            .spacing(6)
+            .padding([6, 10])
+            .height(43.);
+        if pane.tabs.len() == 1 && browser.panes.len() == 1 {
+            return header.into();
+        }
+        let mut tabs = row![].spacing(4).align_y(Alignment::Center);
+        for (index, item) in pane.tabs.iter().enumerate() {
+            let label = location_label(item.place(), &self.app.roots.home, self.lang);
+            let action = if browser.active == pane_index {
+                Action::Tab(index)
+            } else {
+                Action::Pane(pane_index)
+            };
+            let target = self.button(
+                one_line(label, self.size() - 1.).width(115),
+                Some(action),
+                index == pane.active,
+            );
+            let target =
+                mouse_area(target).on_right_press(self.act(if browser.active == pane_index {
+                    Action::TabMenu(index)
+                } else {
+                    Action::Pane(pane_index)
+                }));
+            let close = if browser.active == pane_index {
+                Action::CloseTab(index)
+            } else {
+                Action::Pane(pane_index)
+            };
+            tabs = tabs.push(
+                row![target, self.glyph("close", Some(close), "Close tab", false)]
+                    .align_y(Alignment::Center),
+            );
+        }
+        column![
+            container(scrollable(tabs).horizontal())
+                .padding([3, 7])
+                .width(Fill),
+            self.rule(),
+            header,
+        ]
+        .into()
+    }
+
+    fn content(self, tab: &'a Tab) -> El<'a> {
+        match tab.mode {
+            Mode::Icons => self.grid(tab),
+            Mode::List => self.list(tab, 0, false),
+            Mode::Columns if matches!(tab.place(), Place::Local(_)) => self.columns(tab),
+            Mode::Columns => self.list(tab, 0, false),
+            Mode::Gallery => self.gallery(tab),
+        }
+    }
+
+    fn slot_hint(self, slot: &Slot) -> Option<El<'a>> {
+        let value = if let Some(error) = &slot.error {
+            error.clone()
+        } else if slot.entries.is_empty() && slot.cancel.is_some() {
+            self.tr_label("Loading…").into()
+        } else if slot.entries.is_empty() {
+            self.tr_label(match slot.place {
+                Place::Trash => "No items in the trash",
+                Place::Search { .. } => "No results",
+                Place::Local(_) => "This folder is empty",
+            })
+            .into()
+        } else {
+            return None;
+        };
+        Some(
+            container(self.caption(value).align_x(alignment::Horizontal::Center))
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(18)
+                .into(),
+        )
+    }
+
+    fn vscroll(self, body: impl Into<El<'a>>, tab: &'a Tab, index: usize) -> El<'a> {
+        let slot = &tab.slots[index];
+        let id = self.id;
+        let tab = tab.id;
+        let offset = slot.scroll.offset;
+        let generation = slot.generation;
+        let scroller = scrollable(body)
+            .width(Fill)
+            .height(Fill)
+            .id(scroll_id(tab, index, slot.generation))
+            .on_scroll(move |vp| {
+                Message::Scroll(
+                    id,
+                    tab,
+                    index,
+                    generation,
+                    vp.absolute_offset().y,
+                    vp.bounds().size(),
+                )
+            });
+        let scroller = sensor(scroller)
+            .on_show(move |size| Message::Scroll(id, tab, index, generation, offset, size))
+            .on_resize(move |size| Message::Scroll(id, tab, index, generation, offset, size));
+        widget::keyed_column([(generation, scroller.into())])
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn grid(self, tab: &'a Tab) -> El<'a> {
+        let slot = tab.slot();
+        if let Some(hint) = self.slot_hint(slot) {
+            return hint;
+        }
+        let edge = self.app.settings.icon_size;
+        let pitch = grid_pitch(edge, self.size());
+        let columns = grid_columns(slot.scroll.width, edge);
+        let total = slot.entries.len().div_ceil(columns);
+        let range = visible(
+            total,
+            pitch,
+            slot.scroll.offset,
+            slot.scroll.height.max(300.),
+        );
+        let mut rows = column![Space::new().height(range.start as f32 * pitch)].width(Fill);
+        for y in range.clone() {
+            let mut line = row![].width(Fill);
+            for x in 0..columns {
+                let index = y * columns + x;
+                if let Some(entry) = slot.entries.get(index) {
+                    let thumb = self.thumbnail(entry, Mode::Icons, edge);
+                    let title = short(&entry.label, 22);
+                    let title = self
+                        .body(title)
+                        .size(self.size())
+                        .align_x(alignment::Horizontal::Center)
+                        .wrapping(text::Wrapping::None);
+                    let body =
+                        container(column![thumb, title].spacing(6).align_x(Alignment::Center))
+                            .center_x(Fill)
+                            .center_y(pitch - 8.)
+                            .padding([2, 6]);
+                    line = line.push(self.item(tab, 0, index, body).width(Fill).height(pitch));
+                } else {
+                    line = line.push(Space::new().width(Fill));
+                }
+            }
+            rows = rows.push(line.height(pitch));
+        }
+        rows = rows.push(Space::new().height((total - range.end) as f32 * pitch));
+        let body = container(rows).width(Fill).padding([4, 9]);
+        self.vscroll(body, tab, 0)
+    }
+
+    fn list(self, tab: &'a Tab, index: usize, compact: bool) -> El<'a> {
+        let slot = &tab.slots[index];
+        if let Some(hint) = self.slot_hint(slot) {
+            return hint;
+        }
+        let pitch = list_pitch(self.size());
+        let range = visible(
+            slot.entries.len(),
+            pitch,
+            slot.scroll.offset,
+            slot.scroll.height.max(300.),
+        );
+        let mut rows = column![Space::new().height(range.start as f32 * pitch)].width(Fill);
+        let details = !compact && slot.scroll.width >= 490.;
+        let dates = !compact && slot.scroll.width >= 580.;
+        for i in range.clone() {
+            let entry = &slot.entries[i];
+            let icon = self.file_icon(Some(entry), 21.);
+            let title = row![
+                icon,
+                self.filename(&entry.label),
+                if entry.link {
+                    self.caption("↗")
+                } else {
+                    self.caption("")
+                },
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill);
+            let mut fields = row![title]
+                .width(Fill)
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if details {
+                let bytes = if entry.is_dir() {
+                    "—".into()
+                } else {
+                    byte_size(entry.size)
+                };
+                fields = fields
+                    .push(self.caption(bytes).width(72))
+                    .push(self.caption(self.lang.kind(entry.kind)).width(75));
+            }
+            if dates {
+                fields = fields.push(self.caption(date(entry.modified)).width(130));
+            }
+            if compact && entry.is_dir() {
+                fields = fields.push(glyph("chevron", 12., self.design.muted));
+            }
+            let body = container(fields)
+                .padding([0, 8])
+                .center_y(pitch - 2.)
+                .width(Fill);
+            rows = rows.push(self.item(tab, index, i, body).width(Fill).height(pitch));
+        }
+        rows = rows.push(Space::new().height((slot.entries.len() - range.end) as f32 * pitch));
+        let scroller = self.vscroll(container(rows).width(Fill).padding([2, 5]), tab, index);
+        if compact {
+            return scroller;
+        }
+        let mut header = row![self.sort_control(tab, Sort::Name).width(Fill)].spacing(4);
+        if details {
+            header = header
+                .push(self.sort_control(tab, Sort::Size).width(76))
+                .push(self.sort_control(tab, Sort::Type).width(79));
+        }
+        if dates {
+            header = header.push(self.sort_control(tab, Sort::Modified).width(134));
+        }
+        column![
+            header.padding([3, 10]).align_y(Alignment::Center),
+            self.rule(),
+            scroller
+        ]
+        .height(Fill)
+        .into()
+    }
+
+    fn filename(self, name: &'a str) -> El<'a> {
+        self.ellipsized(name, name)
+    }
+
+    fn ellipsized(self, label: impl Into<Cow<'a, str>>, hint: &'a str) -> El<'a> {
+        tooltip(
+            Element::new(Filename::new(
+                label,
+                self.design.typography.body,
+                self.size(),
+                self.design.ink,
+            )),
+            self.panel(
+                self.body(hint).wrapping(text::Wrapping::WordOrGlyph),
+                self.design.raised,
+                7.,
+            )
+            .max_width(460)
+            .padding([5, 8]),
+            tooltip::Position::FollowCursor,
+        )
+        .delay(std::time::Duration::from_millis(750))
+        .padding(0)
+        .into()
+    }
+
+    fn sort_control(self, tab: &Tab, sort: Sort) -> widget::Button<'a, Message> {
+        let label = self.lang.sort(sort);
+        let title = if tab.sort == sort {
+            format!("{label} {}", if tab.descending { "↓" } else { "↑" })
+        } else {
+            label.into()
+        };
+        self.button(self.caption(title), Some(Action::Sort(sort)), false)
+    }
+
+    fn columns(self, tab: &'a Tab) -> El<'a> {
+        let mut line = row![].height(Fill).spacing(5);
+        for (index, slot) in tab.slots.iter().enumerate() {
+            let name = location_label(&slot.place, &self.app.roots.home, self.lang);
+            let header = container(self.caption(name).wrapping(text::Wrapping::None))
+                .padding([7, 11])
+                .width(Fill)
+                .clip(true);
+            let item = column![header, self.rule(), self.list(tab, index, true)].height(Fill);
+            line = line.push(
+                self.panel(
+                    item,
+                    if index == tab.active {
+                        self.design.surface
+                    } else {
+                        self.design.background
+                    },
+                    7.,
+                )
+                .width(208)
+                .height(Fill)
+                .clip(true),
+            );
+        }
+        if let Some(entry) = tab.slot().current().filter(|entry| !entry.is_dir()) {
+            line = line.push(
+                self.panel(
+                    column![
+                        container(one_line(entry.label.as_str(), self.size()))
+                            .padding([7, 8])
+                            .width(Fill)
+                            .clip(true),
+                        self.rule(),
+                        self.preview(tab, 1., 0),
+                    ]
+                    .height(Fill),
+                    self.design.background,
+                    7.,
+                )
+                .width(255)
+                .height(Fill)
+                .clip(true),
+            );
+        }
+        scrollable(container(line).padding(6))
+            .horizontal()
+            .id(column_scroll_id(tab.id))
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn gallery(self, tab: &'a Tab) -> El<'a> {
+        let slot = tab.slot();
+        if let Some(hint) = self.slot_hint(slot) {
+            return hint;
+        }
+        let width = tab.film_scroll.width.max(360.);
+        let range = visible(
+            slot.entries.len(),
+            FILM_PITCH,
+            tab.film_scroll.offset,
+            width,
+        );
+        let mut film = row![Space::new().width(range.start as f32 * FILM_PITCH)].height(101);
+        for index in range.clone() {
+            let item = &slot.entries[index];
+            let inner = column![
+                self.thumbnail(item, Mode::Gallery, 47.),
+                self.caption(short(&item.label, 14))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_x(Alignment::Center);
+            film = film.push(
+                self.item(tab, 0, index, container(inner).center_x(Fill).center_y(92.))
+                    .width(FILM_PITCH)
+                    .height(98.),
+            );
+        }
+        film = film.push(Space::new().width((slot.entries.len() - range.end) as f32 * FILM_PITCH));
+        let id = self.id;
+        let tab_id = tab.id;
+        let offset = tab.film_scroll.offset;
+        let generation = slot.generation;
+        let scroller = scrollable(film)
+            .horizontal()
+            .id(film_id(tab_id))
+            .width(Fill)
+            .height(105)
+            .on_scroll(move |view| {
+                Message::Film(
+                    id,
+                    tab_id,
+                    generation,
+                    view.absolute_offset().x,
+                    view.bounds().width,
+                )
+            });
+        let scroller = sensor(scroller)
+            .on_show(move |size| Message::Film(id, tab_id, generation, offset, size.width))
+            .on_resize(move |size| Message::Film(id, tab_id, generation, offset, size.width));
+        let scroller = widget::keyed_column([(generation, scroller.into())]).width(Fill);
+        column![
+            container(self.preview(tab, 1., 0))
+                .width(Fill)
+                .height(Fill)
+                .padding(12),
+            row![
+                self.control("Previous item", Action::MoveCursor(-1, false)),
+                Space::new().width(Fill),
+                self.control("Quick Look", Action::QuickLook),
+                self.control("Next item", Action::MoveCursor(1, false)),
+            ]
+            .padding([2, 8]),
+            self.rule(),
+            scroller,
+        ]
+        .height(Fill)
+        .into()
+    }
+
+    fn item(
+        self,
+        tab: &'a Tab,
+        slot: usize,
+        index: usize,
+        content: impl Into<El<'a>>,
+    ) -> widget::Container<'a, Message> {
+        let item = &tab.slots[slot].entries[index];
+        let selected = tab.slots[slot].selected.contains(&item.path);
+        let event = |open, menu| {
+            self.act(Action::Entry {
+                tab: tab.id,
+                slot,
+                index,
+                path: item.path.clone(),
+                open,
+                menu,
+            })
+        };
+        let tile = mouse_area(content.into())
+            .on_press(event(false, false))
+            .on_double_click(event(true, false))
+            .on_right_press(event(false, true))
+            .interaction(iced::mouse::Interaction::Pointer);
+        let d = self.design;
+        let card = container(tile)
+            .clip(true)
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: selected.then_some(d.selection.into()),
+                border: Border {
+                    radius: 7.0.into(),
+                    color: if selected {
+                        mix(d.line, d.accent, 0.55)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.,
+                },
+                ..Default::default()
+            });
+        container(card).padding([1, 3])
+    }
+
+    fn file_icon(self, entry: Option<&Entry>, edge: f32) -> El<'a> {
+        let name = entry.map_or(crate::desktop::QUICK_LOOK_ID, crate::desktop::icon_name);
+        if let Some(handle) = self.app.desktop.icon(name) {
+            return widget::image(handle.clone())
+                .width(edge)
+                .height(edge)
+                .content_fit(ContentFit::Contain)
+                .into();
+        }
+        file_icon(entry.map_or(Kind::File, |entry| entry.kind), edge)
+    }
+
+    fn thumbnail(self, entry: &Entry, mode: Mode, edge: f32) -> El<'a> {
+        let key = preview::Key::new(entry, thumb_edge(mode, self.app.settings.icon_size));
+        if let Some(handle) = self.app.thumbnails.get(&key) {
+            self.panel(
+                widget::image(handle.clone())
+                    .width(edge)
+                    .height(edge)
+                    .content_fit(ContentFit::Contain),
+                self.design.background,
+                6.,
+            )
+            .width(edge)
+            .height(edge)
+            .clip(true)
+            .into()
+        } else {
+            let art = self.file_icon(Some(entry), edge);
+            if entry.link {
+                stack![
+                    art,
+                    container(self.caption("↗"))
+                        .align_right(Fill)
+                        .align_bottom(Fill)
+                ]
+                .width(edge)
+                .height(edge)
+                .into()
+            } else {
+                art
+            }
+        }
+    }
+
+    fn footer(self, browser: &'a Browser) -> El<'a> {
+        let tab = browser.tab();
+        let slot = tab.slot();
+        let mut crumbs = row![].align_y(Alignment::Center).spacing(1);
+        if let Some(path) = tab.place().root() {
+            let mut ancestors: Vec<_> = path.ancestors().collect();
+            ancestors.reverse();
+            for (position, path) in ancestors.iter().enumerate() {
+                if position > 0 {
+                    crumbs = crumbs.push(glyph("chevron", 11., self.design.muted));
+                }
+                let label = if *path == self.app.roots.home {
+                    self.tr_label("Home").into()
+                } else {
+                    display_name(path)
+                };
+                crumbs = crumbs.push(self.button(
+                    self.caption(label).wrapping(text::Wrapping::None),
+                    Some(Action::Navigate(Route::Local(path.to_path_buf()))),
+                    false,
+                ));
+            }
+        } else {
+            crumbs = crumbs.push(self.control("Trash", Action::Navigate(Route::Trash)));
+        }
+        let status = if let Some(status) = &browser.status {
+            status.clone()
+        } else if slot.cancel.is_some() {
+            self.tr_label("Loading…").into()
+        } else if slot.partial {
+            format!(
+                "{} · {} {}",
+                self.tr_label("Partial results"),
+                slot.entries.len(),
+                self.tr_label("items")
+            )
+        } else if !slot.selected.is_empty() {
+            format!(
+                "{} {} / {}",
+                slot.selected.len(),
+                self.tr_label("selected"),
+                slot.entries.len()
+            )
+        } else {
+            format!("{} {}", slot.entries.len(), self.tr_label("items"))
+        };
+        let content = row![
+            self.glyph(
+                "path",
+                Some(Action::EditPath),
+                "Edit path",
+                browser.path_input.is_some()
+            ),
+            scrollable(crumbs).horizontal().anchor_right().width(Fill),
+            self.caption(short(
+                &status,
+                if browser.size.width > 1000. { 70 } else { 35 }
+            ))
+            .wrapping(text::Wrapping::None),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+        self.panel(content, self.design.background, 9.)
+            .padding([2, 6])
+            .width(Fill)
+            .into()
+    }
+
+    fn inspector(self, tab: &'a Tab, full: bool) -> El<'a> {
+        let slot = tab.slot();
+        let mut fields = column![self.heading(self.tr_label("Get Info"))]
+            .spacing(11)
+            .width(Fill);
+        if slot.selected.len() > 1 {
+            fields = fields.push(self.body(format!(
+                "{} {}",
+                slot.selected.len(),
+                self.tr_label("selected")
+            )));
+        } else if let Some(entry) = slot.current() {
+            if !full {
+                fields = fields.push(
+                    container(self.thumbnail(entry, Mode::Icons, 64.))
+                        .center_x(Fill)
+                        .padding([5, 0]),
+                );
+            }
+            fields = fields
+                .push(self.heading(entry.label.as_str()))
+                .push(self.rule());
+            let path = entry
+                .trash
+                .as_ref()
+                .map_or_else(|| entry.path.clone(), |trash| trash.original_path());
+            let mut properties = vec![
+                ("Type", self.lang.kind(entry.kind).into()),
+                (
+                    "Size",
+                    if entry.is_dir() {
+                        "—".into()
+                    } else {
+                        byte_size(entry.size)
+                    },
+                ),
+                ("Modified", date(entry.modified)),
+                ("Permissions", format!("{:04o}", entry.mode & 0o7777)),
+                ("Owner", format!("UID {} · GID {}", entry.uid, entry.gid)),
+                ("Path", path.display().to_string()),
+            ];
+            if let Some((_, Ok(Preview::Image { dimensions, .. }))) = &tab.preview {
+                properties.push(("Dimensions", format!("{} × {}", dimensions.0, dimensions.1)));
+            }
+            if let Some((_, Ok(Preview::Link(path)))) = &tab.preview {
+                properties.push(("Link target", path.display().to_string()));
+            }
+            for (label, value) in properties {
+                fields = fields
+                    .push(column![self.caption(self.tr_label(label)), self.body(value)].spacing(3));
+            }
+            fields = fields.push(self.control("Quick Look", Action::QuickLook));
+        } else {
+            fields = fields.push(self.caption(self.tr_label("No selection")));
+        }
+        scrollable(fields).width(Fill).into()
+    }
+
+    fn preview(self, tab: &'a Tab, zoom: f32, turns: u8) -> El<'a> {
+        let slot = tab.slot();
+        let Some(entry) = slot.current() else {
+            let label = if tab.reveal.is_some() || slot.cancel.is_some() {
+                "Loading…"
+            } else {
+                "Select a file to preview it"
+            };
+            return container(self.caption(self.tr_label(label)))
+                .center(Fill)
+                .into();
+        };
+        let Some((_, preview)) = tab.preview.as_ref().filter(|(path, _)| path == &entry.path)
+        else {
+            let label = if tab.preview_cancel.is_some() {
+                "Loading…"
+            } else {
+                "Preview unavailable"
+            };
+            return container(self.caption(self.tr_label(label)))
+                .center(Fill)
+                .into();
+        };
+        match preview {
+            Ok(Preview::Image { handle, dimensions }) => {
+                let rotation = Rotation::Solid(Radians(turns as f32 * std::f32::consts::FRAC_PI_2));
+                let image = widget::image(handle.clone())
+                    .rotation(rotation)
+                    .content_fit(ContentFit::Contain);
+                if zoom > 1. {
+                    scrollable(
+                        container(
+                            image
+                                .width((dimensions.0 as f32 * zoom).min(4800.))
+                                .height((dimensions.1 as f32 * zoom).min(4800.)),
+                        )
+                        .padding(12),
+                    )
+                    .direction(scrollable::Direction::Both {
+                        vertical: scrollable::Scrollbar::new(),
+                        horizontal: scrollable::Scrollbar::new(),
+                    })
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+                } else {
+                    container(image.width(Fill).height(Fill))
+                        .center(Fill)
+                        .padding(10)
+                        .clip(true)
+                        .into()
+                }
+            }
+            Ok(Preview::Text(content)) | Ok(Preview::Hex { content, .. }) => {
+                let title = matches!(preview, Ok(Preview::Hex { elf: true, .. }))
+                    .then(|| self.caption("ELF"));
+                let mut body = column![].spacing(8);
+                if let Some(title) = title {
+                    body = body.push(title);
+                }
+                body = body.push(
+                    text(content.as_str())
+                        .size(self.size())
+                        .font(self.design.typography.mono)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+                scrollable(container(body).width(Fill).padding(15))
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+            Ok(Preview::Markdown(items)) => {
+                let style = widget::markdown::Settings::with_text_size(
+                    self.size(),
+                    self.app.theme(self.id),
+                );
+                let markdown = widget::markdown::view(items, style).map(|_| Message::Noop);
+                scrollable(container(markdown).padding(18).width(Fill))
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+            Ok(Preview::Link(path)) => container(
+                column![
+                    self.file_icon(Some(entry), 72.),
+                    self.heading(self.tr_label("Link target")),
+                    self.body(path.display().to_string()),
+                ]
+                .align_x(Alignment::Center)
+                .spacing(10),
+            )
+            .center(Fill)
+            .padding(16)
+            .into(),
+            Ok(Preview::Details) => {
+                let mut body = column![
+                    self.file_icon(Some(entry), 82.),
+                    self.heading(entry.label.as_str()),
+                    self.caption(self.lang.kind(entry.kind)),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center);
+                if let Some(occupancy) = self.occupancy(tab) {
+                    body = body.push(occupancy);
+                }
+                scrollable(container(body).center_x(Fill).padding(16))
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+            Err(error) => container(
+                column![
+                    self.file_icon(Some(entry), 64.),
+                    self.heading(self.tr_label("Preview unavailable")),
+                    self.caption(error.as_str()),
+                ]
+                .align_x(Alignment::Center)
+                .spacing(10),
+            )
+            .center(Fill)
+            .padding(16)
+            .into(),
+        }
+    }
+
+    /// L'occupation du dossier choisi (servie par hyprdesk) : total, barre
+    /// empilée par catégorie et sa légende (la couleur ne porte jamais seule
+    /// le sens), plus gros sous-dossiers, âge du calcul et « Actualiser ».
+    fn occupancy(self, tab: &'a Tab) -> Option<El<'a>> {
+        use crate::occupancy::{self as occ, Failure};
+        let state = tab.occupancy.as_ref()?;
+        let lang = self.lang;
+        let o = match &state.result {
+            None => {
+                return Some(
+                    self.caption(self.tr_label("Computing folder usage…"))
+                        .into(),
+                );
+            }
+            Some(Err(Failure::Missing)) => {
+                return Some(
+                    self.caption(self.tr_label("Folder usage needs hyprdesk (hyprdesk dirstats)"))
+                        .align_x(alignment::Horizontal::Center)
+                        .into(),
+                );
+            }
+            Some(Err(Failure::Failed(message))) => {
+                let mut c = column![self.caption(self.tr_label("Folder usage unavailable"))]
+                    .spacing(4)
+                    .align_x(Alignment::Center);
+                if !message.is_empty() {
+                    c = c.push(self.caption(message.as_str()));
+                }
+                return Some(c.into());
+            }
+            Some(Err(Failure::Cancelled)) => return None,
+            Some(Ok(o)) => o,
+        };
+        let d = self.design;
+        let tints = occ::tints(d.accent, d.surface, d.ink);
+        let least = if o.complete() {
+            String::new()
+        } else {
+            format!("{} ", self.tr_label("at least"))
+        };
+        let mut c = column![self.body(format!(
+            "{least}{} · {}",
+            byte_size(o.size),
+            occ::files(lang, o.files)
+        ))]
+        .spacing(8)
+        .width(Fill)
+        .max_width(360);
+        let portions = o.portions();
+        if !portions.is_empty() {
+            let mut bar = row![].spacing(2).height(8).width(Fill);
+            for &(i, p) in &portions {
+                let color = tints[i];
+                bar = bar.push(
+                    container(Space::new())
+                        .width(iced::Length::FillPortion(p))
+                        .height(8)
+                        .style(move |_| container::Style {
+                            background: fill(color),
+                            border: Border {
+                                radius: 2.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            c = c.push(bar);
+            for &(i, _) in &portions {
+                let name = occ::CATEGORIES[i];
+                let Some(share) = o.categories.iter().find(|s| s.category == name) else {
+                    continue;
+                };
+                let color = tints[i];
+                c = c.push(
+                    row![
+                        container(Space::new()).width(9).height(9).style(move |_| {
+                            container::Style {
+                                background: fill(color),
+                                border: Border {
+                                    radius: 2.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                        self.caption(occ::label(lang, name)).width(Fill),
+                        self.caption(format!(
+                            "{} · {} · {}",
+                            byte_size(share.size),
+                            occ::files(lang, share.files),
+                            occ::percent(share.size, o.size)
+                        )),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        let largest = o.largest(3);
+        if !largest.is_empty() {
+            c = c.push(self.caption(self.tr_label("Largest subfolders")));
+            for (name, size) in largest {
+                let name = name.map_or_else(
+                    || self.tr_label("Files in this folder").to_owned(),
+                    str::to_owned,
+                );
+                let ratio = if o.size == 0 {
+                    0.
+                } else {
+                    size as f32 / o.size as f32
+                };
+                let accent = d.accent;
+                let track = mix(d.surface, d.ink, 0.15);
+                c = c.push(
+                    column![
+                        row![
+                            one_line(name, (self.size() - 2.).max(11.))
+                                .color(d.ink)
+                                .width(Fill),
+                            self.caption(format!(
+                                "{} · {}",
+                                byte_size(size),
+                                occ::percent(size, o.size)
+                            )),
+                        ]
+                        .spacing(7),
+                        widget::progress_bar(0.0..=1.0, ratio)
+                            .girth(4)
+                            .style(move |_| widget::progress_bar::Style {
+                                background: iced::Background::Color(track),
+                                bar: iced::Background::Color(accent),
+                                border: Border {
+                                    radius: 2.0.into(),
+                                    ..Default::default()
+                                },
+                            }),
+                    ]
+                    .spacing(3),
+                );
+            }
+        }
+        let mut foot = row![
+            self.caption(occ::age(lang, occ::now(), o.computed))
+                .width(Fill)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        foot = if state.busy {
+            foot.push(self.caption(self.tr_label("Updating…")))
+        } else {
+            foot.push(self.control("Refresh", Action::RefreshOccupancy))
+        };
+        c = c.push(foot);
+        Some(c.into())
+    }
+
+    fn quicklook(self, look: &'a Look) -> El<'a> {
+        let Some(browser) = self.app.browsers.get(&look.browser) else {
+            return Space::new().into();
+        };
+        let tab = browser.tab();
+        let entry = tab.slot().current();
+        let title = entry.map_or_else(|| self.tr_label("Quick Look"), |entry| entry.label.as_str());
+        let image = matches!(tab.preview, Some((_, Ok(Preview::Image { .. }))));
+        let mut controls = row![
+            self.glyph("left", Some(Action::LookStep(-1)), "Previous item", false),
+            self.glyph("right", Some(Action::LookStep(1)), "Next item", false),
+            Space::new().width(Fill),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if image {
+            controls = controls
+                .push(self.glyph("minus", Some(Action::Zoom(-0.25)), "Zoom out", false))
+                .push(self.control("Fit", Action::Zoom(0.)))
+                .push(self.glyph("plus", Some(Action::Zoom(0.25)), "Zoom in", false))
+                .push(self.control("Rotate", Action::Rotate));
+        }
+        if entry.is_some_and(|entry| entry.kind == Kind::Pdf && !entry.link) {
+            let page = tab.preview_page;
+            controls = controls
+                .push(self.glyph(
+                    "left",
+                    (page > 1).then_some(Action::PreviewPage(-1)),
+                    "Previous page",
+                    false,
+                ))
+                .push(self.caption(format!("{} {page}", self.tr_label("Page"))))
+                .push(self.glyph("right", Some(Action::PreviewPage(1)), "Next page", false));
+        }
+        controls = controls.push(self.control("Fullscreen", Action::Fullscreen));
+        let header = row![
+            self.file_icon(entry, 29.),
+            column![
+                one_line(title, self.size() + 3.),
+                self.caption(entry.map_or_else(String::new, |e| {
+                    format!("{} · {}", self.lang.kind(e.kind), byte_size(e.size))
+                }))
+            ]
+            .spacing(3)
+            .width(Fill),
+            self.control("Close", Action::Dismiss),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([9, 12]);
+        self.panel(
+            column![
+                header,
+                self.rule(),
+                self.preview(tab, look.zoom, look.turns),
+                self.rule(),
+                controls.padding([5, 9])
+            ]
+            .height(Fill),
+            self.design.surface,
+            13.,
+        )
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn dialog(self, browser: &'a Browser, dialog: &'a Dialog) -> El<'a> {
+        let tab = browser.tab();
+        let mut content = column![].spacing(9).width(Fill);
+        let title = match dialog {
+            Dialog::Actions | Dialog::Context => {
+                content = content.push(self.actions(browser, matches!(dialog, Dialog::Context)));
+                "Actions"
+            }
+            Dialog::Jobs => {
+                content = content.push(self.jobs());
+                "Operations"
+            }
+            Dialog::Settings => {
+                content = content.push(self.settings());
+                "Settings"
+            }
+            Dialog::Plugins => {
+                content = content.push(self.plugins(browser));
+                "Plugins"
+            }
+            Dialog::Backup => {
+                content = content.push(self.backup(browser));
+                "Backup"
+            }
+            Dialog::TimeMachine(timeline) => {
+                content = content.push(self.time_machine(timeline));
+                "Time Machine (Backup)"
+            }
+            Dialog::Connect(form) => {
+                content = content.push(self.connection(browser, form));
+                "Connect to server"
+            }
+            Dialog::Tour(step) => {
+                content = content.push(self.tour(*step));
+                "Guided tour"
+            }
+
+            Dialog::Palette(value) => {
+                content = content.push(
+                    text_input(self.tr_label("Search actions"), value)
+                        .id(input_id(self.id, "palette"))
+                        .on_input(move |value| self.act(Action::PaletteInput(value)))
+                        .on_submit(self.act(Action::PaletteSubmit))
+                        .padding(8)
+                        .size(self.size()),
+                );
+                for (label, action) in palette_actions(self.lang, value).into_iter().take(9) {
+                    content = content.push(
+                        self.button(self.body(label), Some(action), false)
+                            .width(Fill),
+                    );
+                }
+                "Command palette"
+            }
+            Dialog::Text { command, value } => {
+                let title = match command {
+                    TextCommand::Folder => "Create folder",
+                    TextCommand::File => "Create file",
+                    TextCommand::Rename => "Rename",
+                    TextCommand::SaveSearch => "Save search",
+                };
+                let valid = if matches!(command, TextCommand::SaveSearch) {
+                    !value.trim().is_empty()
+                } else {
+                    valid_name(value)
+                };
+                content = content
+                    .push(
+                        text_input(self.tr_label("Name"), value)
+                            .id(input_id(self.id, "form"))
+                            .on_input(move |value| self.act(Action::FormInput(value)))
+                            .on_submit(self.act(Action::SubmitForm))
+                            .padding(8)
+                            .size(self.size()),
+                    )
+                    .push(
+                        row![
+                            Space::new().width(Fill),
+                            self.control("Cancel", Action::Dismiss),
+                            self.button(
+                                self.body(self.tr_label("Save")),
+                                valid.then_some(Action::SubmitForm),
+                                true
+                            ),
+                        ]
+                        .spacing(6),
+                    );
+                if let Some(status) = &browser.status {
+                    content = content.push(self.caption(status.as_str()).color(self.design.danger));
+                }
+                title
+            }
+            Dialog::Transfer {
+                sources,
+                destination,
+                cut,
+            } => {
+                content = content
+                    .push(self.body(format!(
+                        "{} {} · {}",
+                        sources.len(),
+                        self.tr_label("items"),
+                        self.tr_label(if *cut { "Cut" } else { "Copy" })
+                    )))
+                    .push(self.caption(destination.display().to_string()))
+                    .push(self.rule())
+                    .push(self.caption(self.tr_label("If a name already exists")))
+                    .push(
+                        row![
+                            self.control("Stop on conflict", Action::Transfer(Collision::Stop)),
+                            self.control("Skip conflicts", Action::Transfer(Collision::Skip)),
+                            self.button(
+                                self.body(self.tr_label("Keep both")),
+                                Some(Action::Transfer(Collision::KeepBoth)),
+                                true
+                            ),
+                        ]
+                        .spacing(4)
+                        .wrap(),
+                    );
+                "Copy or move files"
+            }
+            Dialog::EmptyTrash { items: None, .. } => {
+                content = content.push(self.caption(self.tr_label("Loading…")));
+                "Empty Trash"
+            }
+            Dialog::Purge(_) | Dialog::Erase(_) | Dialog::EmptyTrash { items: Some(_), .. } => {
+                let (count, warning, action) = match dialog {
+                    Dialog::Purge(items) => (
+                        items.len(),
+                        "This permanently deletes the selected items from the Trash.",
+                        "Delete permanently",
+                    ),
+                    Dialog::Erase(paths) => (
+                        paths.len(),
+                        "This permanently deletes the selected files and folders.",
+                        "Delete permanently",
+                    ),
+                    Dialog::EmptyTrash {
+                        items: Some(items), ..
+                    } => (
+                        items.len(),
+                        "This permanently deletes these items from the Trash.",
+                        "Empty Trash",
+                    ),
+                    _ => unreachable!(),
+                };
+                content = content
+                    .push(self.body(self.tr_label(warning)))
+                    .push(self.caption(format!(
+                        "{count} {} · {}",
+                        self.tr_label("items"),
+                        self.tr_label("You cannot undo this operation.")
+                    )))
+                    .push(
+                        row![
+                            Space::new().width(Fill),
+                            self.control("Cancel", Action::Dismiss),
+                            self.button(
+                                self.body(self.tr_label(action)).color(self.design.danger),
+                                Some(Action::ConfirmPurge),
+                                true
+                            ),
+                        ]
+                        .spacing(6),
+                    );
+                action
+            }
+            Dialog::Tags {
+                value,
+                common,
+                rename,
+            } => {
+                if let Some(common) = common {
+                    if rename.is_none() {
+                        for tag in &self.app.settings.tags {
+                            let selected = common.contains(&tag.id);
+                            let color = tag_color(&tag.color, self.design.accent);
+                            let action = (!tab.slot().selected.is_empty())
+                                .then(|| Action::ToggleTag(tag.id.clone()));
+                            let control = self
+                                .button(
+                                    row![
+                                        self.body("●").color(color),
+                                        self.body(tag.name.as_str()),
+                                        Space::new().width(Fill),
+                                        self.caption(if selected { "✓" } else { "" }),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                    action,
+                                    selected,
+                                )
+                                .width(Fill);
+                            content = content.push(
+                                row![
+                                    control,
+                                    self.control("Rename", Action::RenameTag(tag.id.clone())),
+                                    self.glyph(
+                                        "close",
+                                        Some(Action::RemoveTag(tag.id.clone())),
+                                        "Remove tag",
+                                        false
+                                    ),
+                                ]
+                                .align_y(Alignment::Center),
+                            );
+                        }
+                    }
+                    content = content.push(
+                        row![
+                            text_input(self.tr_label("Tag name"), value)
+                                .id(input_id(self.id, "tag"))
+                                .on_input(move |value| self.act(Action::TagInput(value)))
+                                .on_submit(self.act(Action::SaveTag))
+                                .padding(8)
+                                .size(self.size()),
+                            self.control(
+                                if rename.is_some() {
+                                    "Save"
+                                } else {
+                                    "Create tag"
+                                },
+                                Action::SaveTag
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                    if let Some(status) = &browser.status {
+                        content =
+                            content.push(self.caption(status.as_str()).color(self.design.danger));
+                    }
+                } else {
+                    content = content.push(self.caption(self.tr_label("Loading…")));
+                }
+                "Tags"
+            }
+            Dialog::Properties => {
+                content = content.push(self.inspector(tab, true));
+                "Get Info"
+            }
+        };
+        let heading = row![
+            self.heading(self.tr_label(title)),
+            Space::new().width(Fill),
+            self.glyph(
+                "close",
+                (!matches!(dialog, Dialog::TimeMachine(timeline) if timeline.busy == Some(crate::backup::Work::Restore)))
+                    .then_some(Action::Dismiss),
+                "Close",
+                false,
+            ),
+        ]
+        .align_y(Alignment::Center);
+        let body = column![
+            heading,
+            self.rule(),
+            scrollable(content.padding(2)).width(Fill)
+        ]
+        .spacing(12);
+        self.panel(body, self.design.raised, 15.)
+            .padding(16)
+            .width(Fill)
+            .max_width(500)
+            .max_height((browser.size.height - 45.).clamp(330., 600.))
+            .into()
+    }
+
+    fn actions(self, browser: &'a Browser, context: bool) -> El<'a> {
+        let tab = browser.tab();
+        let slot = tab.slot();
+        let trash = matches!(tab.place(), Place::Trash);
+        let local = matches!(tab.place(), Place::Local(_));
+        let mut actions: Vec<(&'static str, Action)> = Vec::new();
+        if !slot.selected.is_empty() {
+            actions.extend([
+                ("Open", Action::OpenSelected),
+                ("Quick Look", Action::QuickLook),
+                ("Get Info", Action::Properties),
+                ("Copy path", Action::CopyPath),
+            ]);
+            if trash {
+                actions.extend([
+                    ("Restore", Action::Restore),
+                    ("Delete permanently", Action::Purge),
+                ]);
+            } else {
+                if self.app.settings.plugins.backup && self.app.backup_available {
+                    actions.push(("Time Machine (Backup)", Action::TimeMachine));
+                    actions.push(("Add to Hyprdesk backup", Action::AddToBackup));
+                }
+                if slot.current().is_some_and(|entry| entry.is_dir()) {
+                    actions.extend([
+                        ("Open in new tab", Action::OpenSelectedTab),
+                        ("Open in new window", Action::OpenSelectedWindow),
+                    ]);
+                }
+                actions.extend([
+                    ("Copy", Action::Copy(false)),
+                    ("Cut", Action::Copy(true)),
+                    ("Move to Trash", Action::Trash),
+                    ("Tags", Action::Tags),
+                ]);
+                if slot.selected.len() == 1 {
+                    actions.push(("Rename", Action::Form(TextCommand::Rename)));
+                    if local {
+                        actions.extend([
+                            ("Create symbolic link", Action::Link(true)),
+                            ("Create hard link", Action::Link(false)),
+                        ]);
+                    }
+                }
+                if local {
+                    actions.push(("Duplicate", Action::Duplicate));
+                }
+                if browser.panes.len() == 2 {
+                    actions.extend([
+                        ("Copy to other pane", Action::OtherPane(false)),
+                        ("Move to other pane", Action::OtherPane(true)),
+                    ]);
+                }
+            }
+        }
+        if local {
+            actions.extend([
+                ("Create folder", Action::Form(TextCommand::Folder)),
+                ("Create file", Action::Form(TextCommand::File)),
+                ("Open in terminal", Action::Terminal),
+                ("Add to favorites", Action::AddFavorite),
+            ]);
+            if self.app.clipboard.is_some() {
+                actions.push(("Paste", Action::Paste));
+            }
+        }
+        if trash && !self.app.emptying_trash() {
+            actions.push(("Empty Trash", Action::EmptyTrash));
+        }
+        if matches!(tab.place(), Place::Search { .. }) {
+            actions.push(("Save search", Action::SaveSearch));
+            if let Some(root) = tab.place().root() {
+                actions.push((
+                    "Clear search",
+                    Action::Navigate(Route::Local(root.to_owned())),
+                ));
+            }
+        }
+        if !self.app.undo.is_empty() {
+            actions.push(("Undo", Action::Undo));
+        }
+        if !context || slot.selected.is_empty() {
+            actions.extend([
+                ("Refresh", Action::Reload),
+                ("New window", Action::NewWindow),
+                ("New tab", Action::NewTab),
+                ("Duplicate tab", Action::DuplicateTab),
+                ("Split view", Action::Split),
+                (
+                    if self.app.settings.show_hidden {
+                        "Hide hidden files"
+                    } else {
+                        "Show hidden files"
+                    },
+                    Action::Hidden,
+                ),
+                (
+                    if self.app.settings.sidebar {
+                        "Hide sidebar"
+                    } else {
+                        "Show sidebar"
+                    },
+                    Action::Sidebar,
+                ),
+                (
+                    if self.app.settings.inspector {
+                        "Hide inspector"
+                    } else {
+                        "Show inspector"
+                    },
+                    Action::Inspector,
+                ),
+                ("Operations", Action::Jobs),
+                ("Tags", Action::Tags),
+                ("Command palette", Action::Palette),
+                ("Settings", Action::Settings),
+                ("Plugins", Action::Plugins),
+                ("Guided tour", Action::Tour),
+            ]);
+            if !browser.pane().closed.is_empty() {
+                actions.push(("Reopen closed tab", Action::ReopenTab));
+            }
+            if browser.pane().tabs.len() > 1 {
+                actions.push(("Detach tab", Action::DetachTab));
+            }
+        }
+        let mut values = column![].spacing(3);
+        for entries in actions.chunks(2) {
+            let mut line = row![].width(Fill).spacing(4);
+            for (label, action) in entries {
+                line = line.push(self.control(label, action.clone()).width(Fill).padding(8));
+            }
+            if entries.len() == 1 {
+                line = line.push(Space::new().width(Fill));
+            }
+            values = values.push(line);
+        }
+        let mut sorting = row![self.caption(self.tr_label("Sort"))]
+            .spacing(4)
+            .align_y(Alignment::Center);
+        for sort in Sort::ALL {
+            sorting = sorting.push(self.sort_control(tab, sort));
+        }
+        column![values, self.rule(), sorting.wrap()]
+            .spacing(7)
+            .into()
+    }
+
+    fn jobs(self) -> El<'a> {
+        let mut jobs = column![].spacing(10);
+        if self.app.jobs.is_empty() {
+            return self.caption(self.tr_label("No file operations yet")).into();
+        }
+        for job in self.app.jobs.iter().rev() {
+            let title = match &job.operation {
+                Operation::Create {
+                    directory: true, ..
+                } => "Create folder",
+                Operation::Create {
+                    directory: false, ..
+                } => "Create file",
+                Operation::Rename { .. } => "Rename",
+                Operation::Transfer { cut: true, .. } => "Cut",
+                Operation::Transfer { cut: false, .. } => "Copy",
+                Operation::Trash(_) => "Move to Trash",
+                Operation::Restore(_) => "Restore",
+                Operation::Purge(_) | Operation::Erase(_) => "Delete permanently",
+                Operation::EmptyTrash(_) => "Empty Trash",
+                Operation::Link { symbolic: true, .. } => "Create symbolic link",
+                Operation::Link {
+                    symbolic: false, ..
+                } => "Create hard link",
+                Operation::Undo(_) => "Undo",
+                Operation::Tags { .. } => "Tags",
+            };
+            let (status, count) =
+                job.outcome
+                    .as_ref()
+                    .map_or(("Working…", job.progress), |outcome| {
+                        let label = if outcome.cancelled {
+                            "Cancelled"
+                        } else if !outcome.errors.is_empty() {
+                            "Failed"
+                        } else {
+                            "Completed"
+                        };
+                        (label, outcome.completed)
+                    });
+            let header = row![
+                self.body(self.tr_label(title)),
+                Space::new().width(Fill),
+                self.caption(format!("{} · {count}/{}", self.tr_label(status), job.total)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            let mut info = column![header].spacing(4);
+            if let Some(outcome) = &job.outcome {
+                if outcome.skipped > 0 {
+                    info = info.push(self.caption(format!(
+                        "{} · {}",
+                        self.tr_label("Skipped"),
+                        outcome.skipped
+                    )));
+                }
+                for error in &outcome.errors {
+                    info = info.push(self.caption(error).color(self.design.danger));
+                }
+            } else {
+                info = info.push(
+                    widget::progress_bar(0. ..=job.total.max(1) as f32, job.progress as f32)
+                        .length(Fill)
+                        .girth(5),
+                );
+            }
+            jobs = jobs.push(
+                self.panel(info, self.design.surface, 8.)
+                    .padding(9)
+                    .width(Fill),
+            );
+        }
+        if self.app.jobs.iter().any(|job| job.outcome.is_none()) {
+            jobs = jobs.push(self.control("Cancel", Action::CancelJob));
+        }
+        jobs.into()
+    }
+
+    fn time_machine(self, timeline: &'a crate::backup::Timeline) -> El<'a> {
+        use crate::backup::Work;
+
+        let mut content = column![].spacing(9).width(Fill);
+        if !timeline.versions.is_empty() {
+            let mut dates = column![].spacing(3).width(Fill);
+            for (index, version) in timeline.versions.iter().enumerate() {
+                let label = row![
+                    self.body(&version.date),
+                    Space::new().width(Fill),
+                    self.caption(&version.short_id),
+                ]
+                .align_y(Alignment::Center);
+                dates = dates.push(
+                    self.button(
+                        label,
+                        timeline
+                            .busy
+                            .is_none()
+                            .then_some(Action::ChooseBackupDate(index)),
+                        timeline.selected == Some(index),
+                    )
+                    .width(Fill),
+                );
+            }
+            content = content
+                .push(self.caption(self.tr_label("Choose a backup date")))
+                .push(container(scrollable(dates).width(Fill)).max_height(220));
+        } else if timeline.busy.is_none() && timeline.error.is_none() {
+            content = content.push(self.body(self.tr_label("No backup dates for this selection")));
+        }
+        if let Some(work) = timeline.busy {
+            let label = match work {
+                Work::History => "Loading backup dates…",
+                Work::Check => "Checking this backup…",
+                Work::Restore => "Restoring from backup…",
+            };
+            content = content.push(self.caption(self.tr_label(label)));
+        }
+        if let Some(error) = &timeline.error {
+            content = content.push(self.body(error).color(self.design.danger));
+        }
+        if let Some(results) = &timeline.results {
+            for result in results {
+                if let Some(destination) = &result.destination {
+                    content = content.push(self.body(destination.display().to_string()));
+                } else if let Some(error) = &result.error {
+                    content = content.push(
+                        self.body(format!("{} · {error}", result.source.display()))
+                            .color(self.design.danger),
+                    );
+                }
+            }
+        } else if let Some(found) = &timeline.found {
+            if found.is_empty() {
+                content = content.push(
+                    self.body(self.tr_label("The selected items are absent from this backup")),
+                );
+            } else {
+                content = content
+                    .push(self.body(format!(
+                        "{} / {} · {}",
+                        found.len(),
+                        timeline.paths.len(),
+                        self.tr_label("Selected items available")
+                    )))
+                    .push(self.caption(
+                        self.tr_label("Dated copies will appear alongside the current items."),
+                    ));
+            }
+        }
+        if !timeline.versions.is_empty() && timeline.results.is_none() {
+            content = content.push(
+                self.button(
+                    self.body(self.tr_label("Restore available items")),
+                    timeline
+                        .can_restore()
+                        .then_some(Action::RestoreBackupVersion),
+                    true,
+                ),
+            );
+        }
+        content.into()
+    }
+
+    fn plugins(self, browser: &'a Browser) -> El<'a> {
+        let plugins = &self.app.settings.plugins;
+        let mut controls = column![
+            self.heading(self.tr_label("Search")),
+            toggler(plugins.index)
+                .label(self.tr_label("Hyprdesk index (:f)"))
+                .on_toggle(move |value| self.act(Action::IndexEnabled(value)))
+                .text_size(self.size()),
+            self.caption(self.tr_label("Default search engine")),
+            row![
+                self.button(
+                    self.body(self.tr_label("Direct search")),
+                    Some(Action::SearchBackend(SearchBackend::Direct)),
+                    plugins.search == SearchBackend::Direct || !plugins.index
+                ),
+                self.button(
+                    self.body(self.tr_label("Hyprdesk index")),
+                    plugins
+                        .index
+                        .then_some(Action::SearchBackend(SearchBackend::Indexed)),
+                    plugins.index && plugins.search == SearchBackend::Indexed
+                ),
+            ]
+            .spacing(5),
+            self.caption(
+                self.tr_label("Use :f or :local to select an engine for a single search.")
+            ),
+            self.rule(),
+            row![
+                column![
+                    toggler(plugins.backup)
+                        .label(self.tr_label("Backup"))
+                        .on_toggle(move |enabled| self.act(Action::BackupEnabled(enabled)))
+                        .text_size(self.size()),
+                    self.caption(self.tr_label(if self.app.backup_available {
+                        "Hyprdesk backup sources"
+                    } else {
+                        "Requires Hyprdesk"
+                    })),
+                ]
+                .spacing(3)
+                .width(Fill),
+                self.button(
+                    self.body(self.tr_label("Manage")),
+                    (plugins.backup && self.app.backup_available && !self.app.backup_busy)
+                        .then_some(Action::OpenBackup),
+                    false,
+                ),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+            self.rule(),
+            self.heading(self.tr_label("Network")),
+        ]
+        .spacing(9)
+        .width(Fill);
+        let busy = self.app.network_busy();
+        if !plugins.connections.is_empty() {
+            controls = controls.push(self.caption(self.tr_label("Saved connections")));
+        }
+        for profile in &plugins.connections {
+            let can_open = plugins.network.contains(&profile.protocol)
+                && self.app.network_ready.contains(&profile.protocol);
+            controls = controls.push(
+                row![
+                    self.button(
+                        self.filename(&profile.uri),
+                        (can_open && !busy)
+                            .then(|| Action::OpenSavedConnection(profile.uri.clone())),
+                        false
+                    )
+                    .width(Fill),
+                    self.button(
+                        self.body(self.tr_label("Forget")),
+                        (!busy).then(|| Action::ForgetConnection(profile.uri.clone())),
+                        false
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        for protocol in Protocol::ALL {
+            let enabled = plugins.network.contains(&protocol);
+            let available = self.app.network_ready.contains(&protocol);
+            let state = if available {
+                self.tr_label("Available").into()
+            } else {
+                format!("{} {}", self.tr_label("Requires"), protocol.packages())
+            };
+            let card = row![
+                column![
+                    toggler(enabled)
+                        .label(protocol.title())
+                        .text_size(self.size())
+                        .on_toggle(
+                            move |enabled| self.act(Action::NetworkEnabled(protocol, enabled))
+                        ),
+                    self.caption(state),
+                ]
+                .spacing(3)
+                .width(Fill),
+                self.button(
+                    self.body(self.tr_label("Connect")),
+                    (enabled && available && !busy).then_some(Action::Connect(protocol)),
+                    false
+                ),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center);
+            controls = controls.push(
+                self.panel(card, self.design.surface, 8.)
+                    .padding(9)
+                    .width(Fill),
+            );
+        }
+        for mount in &self.app.mounts {
+            let browse = mount
+                .path
+                .as_ref()
+                .map(|path| Action::Navigate(Route::Local(path.clone())));
+            let line = row![
+                self.button(self.body(mount.server.uri.as_str()), browse, false)
+                    .width(Fill),
+                self.button(
+                    self.body(self.tr_label("Disconnect")),
+                    (!busy).then(|| Action::Disconnect(mount.server.uri.clone())),
+                    false
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            controls = controls.push(line);
+        }
+        if busy {
+            controls = controls.push(self.control("Cancel connection", Action::CancelConnection));
+        }
+        if let Some(status) = &browser.status {
+            controls = controls.push(self.body(status));
+        }
+        controls.into()
+    }
+
+    fn backup(self, browser: &'a Browser) -> El<'a> {
+        let tab = browser.tab();
+        let busy = self.app.backup_busy;
+        let mut content = column![
+            self.caption(self.tr_label("Hyprdesk includes these items in its configured backups.")),
+            self.button(
+                self.body(self.tr_label("Add selected items")),
+                (!busy && !matches!(tab.place(), Place::Trash) && !tab.slot().selected.is_empty())
+                    .then_some(Action::AddToBackup),
+                true,
+            ),
+        ]
+        .spacing(9)
+        .width(Fill);
+        if busy {
+            content = content.push(self.caption(self.tr_label("Loading…")));
+        } else if self.app.backup_sources.is_empty() && browser.status.is_none() {
+            content = content.push(self.caption(self.tr_label("No items selected for backup")));
+        }
+        for path in &self.app.backup_sources {
+            content = content.push(
+                row![
+                    self.ellipsized(display_name(path), path.to_str().unwrap_or_default()),
+                    self.button(
+                        self.body(self.tr_label("Remove")),
+                        (!busy).then(|| Action::RemoveFromBackup(path.clone())),
+                        false,
+                    )
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Some(status) = &browser.status {
+            content = content.push(self.body(status));
+        }
+        content.into()
+    }
+
+    fn connection(self, browser: &'a Browser, form: &'a crate::network::NetworkForm) -> El<'a> {
+        let protocol = form.protocol;
+        let busy = self.app.network_busy();
+        let browse = form.is_smb_root();
+        let mut content = column![
+            self.heading(protocol.title()),
+            self.caption(self.tr_label("Server address")),
+            text_input(protocol.example(), &form.address)
+                .id(input_id(self.id, "server"))
+                .on_input_maybe(
+                    (!busy).then_some(move |value| self.act(Action::ConnectAddress(value)))
+                )
+                .on_submit(self.act(Action::SubmitConnection))
+                .padding(8)
+                .size(self.size())
+                .font(self.design.typography.body),
+        ]
+        .spacing(8)
+        .width(Fill);
+        if protocol == Protocol::Smb {
+            content = content.push(
+                toggler(form.credentials.anonymous)
+                    .label(self.tr_label("Guest"))
+                    .on_toggle_maybe(
+                        (!busy).then_some(move |value| self.act(Action::ConnectGuest(value))),
+                    )
+                    .text_size(self.size()),
+            );
+            if !form.credentials.anonymous {
+                content = content.push(
+                    text_input(self.tr_label("Domain (optional)"), &form.credentials.domain)
+                        .on_input_maybe(
+                            (!busy).then_some(move |value| self.act(Action::ConnectDomain(value))),
+                        )
+                        .padding(8)
+                        .size(self.size())
+                        .font(self.design.typography.body),
+                );
+            }
+        }
+        if matches!(protocol, Protocol::Smb | Protocol::WebDav) && !form.credentials.anonymous {
+            content = content.push(
+                text_input(
+                    self.tr_label("Password (if required)"),
+                    form.credentials.password.get(),
+                )
+                .on_input_maybe((!busy).then_some(move |password| {
+                    self.act(Action::ConnectPassword(crate::backend::Password::new(
+                        password,
+                    )))
+                }))
+                .on_submit(self.act(Action::SubmitConnection))
+                .padding(8)
+                .size(self.size())
+                .secure(true)
+                .font(self.design.typography.body),
+            );
+        }
+        if protocol == Protocol::Sshfs {
+            content = content
+                .push(self.caption(self.tr_label("SSHFS uses your SSH agent and known_hosts.")));
+        }
+        if protocol == Protocol::WebDav {
+            content = content
+                .push(self.caption(self.tr_label("Use davs:// for an encrypted connection.")));
+        }
+        content = content.push(
+            toggler(form.remember)
+                .label(self.tr_label("Remember this connection"))
+                .on_toggle_maybe(
+                    (!busy)
+                        .then_some(move |remember| self.act(Action::RememberConnection(remember))),
+                )
+                .text_size(self.size()),
+        );
+        content = content.push(if busy {
+            self.control("Cancel connection", Action::CancelConnection)
+        } else {
+            self.button(
+                self.body(self.tr_label(if browse { "List shares" } else { "Connect" })),
+                (!form.address.trim().is_empty()).then_some(Action::SubmitConnection),
+                true,
+            )
+        });
+        if busy {
+            content = content.push(self.caption(self.tr_label(if browse {
+                "Looking for shares…"
+            } else {
+                "Connecting…"
+            })));
+        }
+        if let Some(shares) = &form.shares {
+            if shares.is_empty() {
+                content = content.push(self.caption(self.tr_label(
+                    "No shares listed. If you know the share name, add it to the address.",
+                )));
+            } else {
+                let names = column(shares.iter().map(|name| {
+                    self.button(
+                        self.body(display_name(std::path::Path::new(name)))
+                            .width(Fill),
+                        (!busy).then(|| Action::ConnectShare(name.clone())),
+                        false,
+                    )
+                    .width(Fill)
+                    .into()
+                }))
+                .spacing(3)
+                .width(Fill);
+                content = content
+                    .push(self.caption(self.tr_label("Available shares")))
+                    .push(container(scrollable(names)).max_height(150));
+            }
+        }
+        if let Some(status) = &browser.status {
+            content = content.push(self.body(status));
+        }
+        content.into()
+    }
+
+    fn tour(self, step: usize) -> El<'a> {
+        let steps = crate::tour::STEPS;
+        let current = &steps[step];
+        let mut keys = column![].spacing(7);
+        for (keys_label, action) in current.shortcuts {
+            keys = keys.push(
+                row![
+                    self.panel(
+                        self.caption(self.tr_label(keys_label))
+                            .font(self.design.typography.mono),
+                        self.design.background,
+                        5.
+                    )
+                    .padding([3, 8]),
+                    self.body(self.tr_label(action)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        let end = step + 1 == steps.len();
+        column![
+            row![
+                glyph(current.icon, 27., self.design.accent),
+                self.heading(self.tr_label(current.title)),
+                Space::new().width(Fill),
+                self.caption(format!("{} / {}", step + 1, steps.len())),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            self.body(self.tr_label(current.description)),
+            keys,
+            self.rule(),
+            row![
+                self.control("Skip tour", Action::TourFinish),
+                Space::new().width(Fill),
+                self.button(
+                    self.body(self.tr_label("Back")),
+                    (step > 0).then_some(Action::TourBack),
+                    false
+                ),
+                self.button(
+                    self.body(self.tr_label(if end { "Finish" } else { "Continue" })),
+                    Some(Action::TourNext),
+                    true
+                ),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(14)
+        .width(Fill)
+        .into()
+    }
+
+    fn settings(self) -> El<'a> {
+        let settings = &self.app.settings;
+        let mut appearances = row![].spacing(5);
+        for appearance in [Appearance::Hyprdesk, Appearance::Dark, Appearance::Light] {
+            appearances = appearances.push(self.button(
+                self.body(self.lang.appearance(appearance)),
+                Some(Action::Appearance(appearance)),
+                settings.appearance == appearance,
+            ));
+        }
+        let mut modes = row![].spacing(5);
+        for mode in Mode::ALL {
+            modes = modes.push(self.button(
+                self.body(self.lang.mode(mode)),
+                Some(Action::DefaultMode(mode)),
+                settings.default_mode == mode,
+            ));
+        }
+        let setting = |label, range, value, action: fn(f32) -> Action| {
+            column![
+                row![
+                    self.caption(self.tr_label(label)),
+                    Space::new().width(Fill),
+                    self.caption(format!("{value:.0} px"))
+                ],
+                slider(range, value, move |value| self.act(action(value))).step(1_f32),
+            ]
+            .spacing(6)
+        };
+        column![
+            self.caption(self.tr_label("Appearance")),
+            appearances,
+            self.caption(self.tr_label("Default view")),
+            modes.wrap(),
+            self.rule(),
+            setting(
+                "Icon size",
+                32. ..=128.,
+                settings.icon_size,
+                Action::IconSize
+            ),
+            setting(
+                "Text size",
+                12. ..=22.,
+                settings.text_size,
+                Action::TextSize
+            ),
+            setting(
+                "Sidebar width",
+                140. ..=420.,
+                settings.sidebar_width,
+                Action::SidebarWidth
+            ),
+            setting(
+                "Inspector width",
+                180. ..=440.,
+                settings.inspector_width,
+                Action::InspectorWidth
+            ),
+            self.rule(),
+            row![
+                self.control("Plugins", Action::Plugins),
+                self.control("Guided tour", Action::Tour)
+            ]
+            .spacing(7),
+            toggler(settings.restore_session)
+                .label(self.tr_label("Restore session"))
+                .on_toggle(move |value| self.act(Action::RestoreSession(value)))
+                .text_size(self.size()),
+        ]
+        .spacing(12)
+        .into()
+    }
+}
+
+fn one_line<'a>(name: impl widget::text::IntoFragment<'a>, size: f32) -> widget::Text<'a> {
+    text(name).size(size).wrapping(text::Wrapping::None)
+}
+
+fn short(value: &str, limit: usize) -> String {
+    let characters = value.chars().count();
+    if characters <= limit {
+        return value.into();
+    }
+    let left = limit * 2 / 3;
+    let right = limit - left - 1;
+    format!(
+        "{}…{}",
+        value.chars().take(left).collect::<String>(),
+        value.chars().skip(characters - right).collect::<String>()
+    )
+}
+
+fn file_icon<'a>(kind: Kind, edge: f32) -> El<'a> {
+    let data: &'static [u8] = match kind {
+        Kind::Directory => include_bytes!("../assets/folder.svg"),
+        Kind::Image => include_bytes!("../assets/image.svg"),
+        Kind::Text => include_bytes!("../assets/text.svg"),
+        Kind::Pdf => include_bytes!("../assets/pdf.svg"),
+        Kind::Media => include_bytes!("../assets/media.svg"),
+        Kind::Archive => include_bytes!("../assets/archive.svg"),
+        Kind::Special | Kind::File => include_bytes!("../assets/file.svg"),
+    };
+    svg(svg::Handle::from_memory(data))
+        .width(edge)
+        .height(edge)
+        .into()
+}
+
+fn glyph<'a>(name: &'static str, edge: f32, color: Color) -> El<'a> {
+    let paths = match name {
+        "left" => "M19 12H5m0 0 6-6m-6 6 6 6",
+        "right" => "M5 12h14m0 0-6-6m6 6-6 6",
+        "up" => "M12 19V5m0 0-6 6m6-6 6 6",
+        "down" => "m6 9 6 6 6-6",
+        "chevron" => "m9 6 6 6-6 6",
+        "home" => "M3 10 12 3l9 7v10H3zm6 10v-6h6v6",
+        "folder" => "M3 7h7l2 2h9v11H3z",
+        "file" => "M6 3h8l4 4v14H6zm8 0v5h4M9 12h6m-6 4h6",
+        "grid" => "M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z",
+        "list" => "M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+        "columns" => "M3 4h18v16H3zm6 0v16m6-16v16",
+        "gallery" => "M4 4h16v11H4zm0 15h3m3 0h4m3 0h3M7 12l3-3 3 3 2-2 2 2",
+        "split" => "M3 4h18v16H3zm9 0v16M6 8h3m6 0h3",
+        "sidebar" => "M3 4h18v16H3zm6 0v16M5 8h2m-2 4h2",
+        "search" => "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0zm-2 5 5 5",
+        "info" => "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 11v6m0-10v.1",
+        "plus" => "M12 5v14M5 12h14",
+        "minus" => "M5 12h14",
+        "close" => "m6 6 12 12M6 18 18 6",
+        "dots" => "M5 12h.1m6.9 0h.1m6.9 0h.1",
+        "star" => "m12 3 3 6 7 1-5 5 1 6-6-3-6 3 1-6-5-5 7-1z",
+        "disk" => "M4 6h16l1 11H3zm-1 11v3h18v-3m-5 1h2",
+        "eject" => "M5 15 12 5l7 10zM5 19h14",
+        "trash" => "M4 6h16m-13 0 1 15h8l1-15M9 6V3h6v3m-5 4v7m4-7v7",
+        "path" => "M5 4h14v16H5zm4 4 3 3-3 3m5 0h3",
+        "music" => {
+            "M9 18V6l11-3v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0z"
+        }
+        "play" => "M4 5h16v14H4zm6 4 5 3-5 3z",
+        "activity" => "M3 13h4l3-7 4 12 3-5h4",
+        "settings" => {
+            "M12 4v3m0 10v3m8-8h-3M7 12H4m2-6 2 2m8 8 2 2m-12 0 2-2m8-8 2-2m-2 4a4 4 0 1 1-8 0 4 4 0 0 1 8 0z"
+        }
+        _ => "M5 12h14",
+    };
+    let data = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{paths}" fill="none" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+    );
+    svg(svg::Handle::from_memory(data.into_bytes()))
+        .width(edge)
+        .height(edge)
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .into()
+}
+
+fn tag_color(value: &str, fallback: Color) -> Color {
+    value
+        .strip_prefix('#')
+        .filter(|hex| hex.len() == 6)
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .map_or(fallback, |hex| {
+            Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+        })
+}

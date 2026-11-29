@@ -1,0 +1,125 @@
+# HyprFiles · hyprdesk-scout
+
+HyprFiles est le gestionnaire de fichiers natif de Hyprdesk. Il utilise les fenêtres Iced 0.14 sous Wayland ou X11 avec WGPU et un rendu logiciel de secours. Il fonctionne aussi dans une session Linux autonome.
+
+## Construire et installer
+
+Depuis la racine du dépôt, avec Rust stable 1.99 ou plus récent.
+
+```sh
+cargo build --release --locked -p hyprdesk-scout
+target/release/hyprdesk-scout --detach open "$HOME/Documents"
+bash packaging/hyprfiles/install.sh
+```
+
+L’installation utilisateur expose `hyprdesk-scout` et son alias `hyprfiles` dans `~/.local/bin`. Elle installe une entrée de bureau, une icône et les métadonnées AppStream dans le répertoire de données XDG. `xdg-utils` ouvre les fichiers dans leur application associée et GNU `cp` assure les copies. Le Coup d’œil PDF requiert `pdftoppm` et `prlimit`. La commande de terminal reprend le rôle Terminal publié par Hyprdesk et se replie sur `xdg-terminal-exec` en autonome. L’option `--detach` rend la main dès le lancement. Les erreurs du premier processus détaché sont consignées sous `$XDG_STATE_HOME/hyprfiles/launch.log`.
+
+Pour installer le paquet Arch autonome depuis le dépôt.
+
+```sh
+cd packaging/hyprfiles
+makepkg -si
+```
+
+Le paquet autonome et le paquet Hyprdesk complet fournissent les mêmes fichiers d’installation sous `/usr`. Le paquet Hyprdesk complet inclut Scout. Dans Hyprdesk, le rôle **Fichiers** privilégie l’application explicitement choisie dans **Réglages → Applications**. En l’absence de choix, il utilise HyprFiles quand son binaire et son entrée de bureau sont disponibles. La commande `hyprdesk browse [CHEMIN]` suit ce rôle. `hyprdesk reveal CHEMIN` et Ctrl+Entrée depuis la recherche de fichiers ouvrent le dossier avec le fichier sélectionné dans HyprFiles.
+
+L’association système `inode/directory` s’active au choix avec `bash packaging/hyprfiles/install.sh --default` ou `xdg-mime default io.github.jacquesh82.HyprFiles.desktop inode/directory`. `bash packaging/hyprfiles/uninstall.sh` retire les fichiers installés en conservant les réglages, la session et les tags.
+
+## Naviguer
+
+| Action | Raccourci |
+| --- | --- |
+| Grille, liste, colonnes de Miller, galerie | Ctrl+1 à Ctrl+4 |
+| Double panneau | Ctrl+5 |
+| Nouvel onglet, nouvelle fenêtre | Ctrl+T, Ctrl+N |
+| Fermer ou rouvrir un onglet | Ctrl+W, Ctrl+Maj+T |
+| Changer d’onglet | Ctrl+Tab, Ctrl+Maj+Tab |
+| Modifier le chemin, rechercher | Ctrl+L, Ctrl+F |
+| Historique et parent | Alt+←, Alt+→, Alt+↑ |
+| Fichiers cachés et favori | Ctrl+H, Ctrl+D |
+| Coup d’œil et propriétés | Espace, Alt+Entrée |
+| Renommer ou créer un dossier | F2, Ctrl+Maj+N |
+| Copier, couper, coller et annuler | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z |
+| Mettre à la corbeille ou supprimer avec confirmation | Suppr, Maj+Suppr |
+| Palette de commandes | Ctrl+P |
+| Relancer la visite guidée | F1 |
+
+En vue liste et en vue colonnes, les noms trop longs se terminent par une ellipse. Survolez un nom pour l’afficher en entier ou ouvrez ses propriétés avec Alt+Entrée.
+
+Coup d’œil ouvre une fenêtre dédiée. Espace et Échap la ferment, les flèches parcourent les fichiers et F11 alterne entre plein écran et fenêtre. Les images peuvent être tournées et agrandies. La galerie et la dernière colonne utilisent le même aperçu. Pour un dossier, l’aperçu montre son occupation : barre par catégorie de fichiers et sa légende, plus gros sous-dossiers, âge du calcul et **Actualiser**. Elle vient de `hyprdesk dirstats --json`, avec le cache que partagent le Coup d’œil et le dialogue de fichiers de hyprdesk ; sans hyprdesk, l’aperçu le dit.
+
+Dans la corbeille, le menu **Actions** propose **Restaurer**, **Supprimer définitivement** et **Vider la corbeille**. Le vidage est aussi accessible depuis l’en-tête. Une confirmation indique le nombre d’éléments avant toute suppression définitive.
+
+Saisissez une recherche puis Entrée pour parcourir le dossier courant et ses sous-dossiers. Les critères disponibles comprennent `type:pdf`, `ext:rs`, `name:rapport`, `tag:travail`, `size:>100MB`, `modified:last-week`, `content:hyprland` et `path:Documents`. Les opérateurs `AND`, `OR`, `NOT` et les guillemets sont disponibles. **Enregistrer la recherche** ajoute un dossier intelligent. Le menu **Tags** crée et assigne des tags à la sélection. Les tags utilisent les xattrs et se replient sur SQLite. Le filtre d’un tag dans la barre latérale parcourt le dossier personnel.
+
+## Visite guidée et plugins
+
+Les clés et disques USB reconnus par UDisks2 apparaissent dès le branchement dans **Supports amovibles**, une section repliable de la barre latérale. **Monter** ouvre le volume une fois le montage confirmé. L’icône **Démonter** libère le volume et garde son entrée visible jusqu’à son retrait. HyprFiles utilise l’autorisation système pour ces opérations. Sur une installation autonome, le paquet `udisks2` fournit ce service. [Documentation UDisks2](https://storaged.org/doc/udisks2-api/latest/gdbus-org.freedesktop.UDisks2.Filesystem.html)
+
+Le plugin **Sauvegarde** ajoute aux copies Hyprdesk les fichiers et dossiers choisis avec **Actions → Ajouter à la sauvegarde Hyprdesk**. La liste est accessible dans **Plugins → Sauvegarde → Gérer**. Hyprdesk conserve sa destination, son calendrier et ses exclusions. Une source sélectionnée qui n’est plus accessible reste dans la liste et son absence est signalée lors de la copie.
+
+Pour retrouver une version, sélectionnez un ou plusieurs fichiers ou dossiers, puis ouvrez **Time Machine (Sauvegarde)** dans le menu contextuel. Choisissez une date pour vérifier quels éléments y figurent et cliquez sur **Restaurer les éléments disponibles**. HyprFiles affiche le résultat pour chaque élément. Les copies datées sont créées à côté des éléments actuels et les noms déjà utilisés reçoivent un numéro. Cette restauration nécessite des chemins encodés en UTF-8.
+
+La visite guidée s’ouvre au premier lancement de l’explorateur. Elle explique la navigation, les quatre vues, **Coup d’œil** avec Espace et les deux modes de recherche. Les flèches changent d’étape, Entrée avance et Échap ferme la visite. Relancez-la avec F1 ou depuis **Actions → Visite guidée**.
+
+**Actions → Plugins**, **Réglages → Plugins** et `hyprfiles plugins` ouvrent le gestionnaire. La recherche directe est le mode initial. Choisissez **Index Hyprdesk** comme moteur par défaut ou saisissez `:f facture` pour une seule recherche. `:local facture` force le parcours direct. Le mode indexé utilise le même service que le lanceur Hyprdesk et affiche les résultats accessibles dans le dossier courant. Les filtres de contenu et de tags utilisent la recherche directe. Un dossier intelligent mémorise aussi le moteur qui l’a créé.
+
+Avec le démon fourni par cette version de Hyprdesk, le dossier courant est pris en compte avant le classement et le plafond de 200 résultats. Les anciens démons continuent à répondre et Scout filtre alors les résultats reçus. Utilisez `:local` pour les dossiers hors index ou pour les noms de fichiers non UTF-8.
+
+Les plugins réseau s’activent indépendamment. Cliquez sur **Connecter** dans le gestionnaire ou saisissez l’adresse dans la barre de chemin avec Ctrl+L. Les montages ouverts par Scout figurent dans le gestionnaire et les chemins exposés localement apparaissent dans la barre latérale.
+
+Pour SMB, une adresse de serveur seule comme `smb://nas.local/` permet de **Lister les partages** et de choisir lequel monter. Une adresse complète comme `smb://nas.local/documents` ouvre directement le partage.
+
+| Plugin | Adresse | Dépendances Arch |
+| --- | --- | --- |
+| SMB | `smb://utilisateur@nas.local/partage` | `gvfs`, `gvfs-smb` |
+| NFS | `nfs://nas.local/export` | `gvfs`, `gvfs-nfs` |
+| WebDAV | `davs://utilisateur@serveur.local/documents` | `gvfs`, `gvfs-dnssd` |
+| SSHFS | `sshfs://utilisateur@serveur.local/home/utilisateur` | `sshfs`, `fuse3` |
+
+Les partages mémorisés apparaissent sous **Réseau** dans la barre latérale, dès l’ouverture de HyprFiles. Cliquez sur un partage pour le monter ou ouvrir son dossier. Le gestionnaire **Plugins → Connexions mémorisées** permet aussi de les retrouver. Décochez **Mémoriser cette connexion** avant le montage pour utiliser une connexion temporaire. **Déconnecter** démonte le partage. **Oublier** retire le profil et son mot de passe du trousseau.
+
+Les fichiers SMB, NFS et WebDAV passent par le pont FUSE de GVfs. Scout enregistre les adresses et les réglages dans sa configuration. Les mots de passe des connexions mémorisées sont conservés dans le trousseau de la session via `secret-tool` (paquet `libsecret` sur Arch). Lorsque le trousseau est indisponible, Scout mémorise l’adresse et vous invite à ressaisir le mot de passe au prochain montage. SSHFS utilise l’agent SSH et les clés déjà enregistrées dans `known_hosts`. [Paquets GVfs](https://archlinux.org/packages/extra/x86_64/gvfs/) · [Secret Service](https://specifications.freedesktop.org/secret-service/latest/) · [Manuel SSHFS](https://man.archlinux.org/man/sshfs.1)
+
+## Ligne de commande
+
+```sh
+hyprfiles
+hyprfiles open --new-tab "$HOME/Documents"
+hyprfiles open --new-window /tmp
+hyprfiles reveal "$HOME/Documents/rapport.pdf"
+hyprfiles preview "$HOME/Documents/rapport.pdf"
+hyprfiles search ':local type:pdf OR ext:md' "$HOME/Documents"
+hyprfiles search ':f facture' "$HOME/Documents"
+hyprfiles plugins
+hyprfiles trash
+hyprfiles settings
+```
+
+Le socket versionné transmet les requêtes à l’instance de la session. Les chemins locaux et les URI `file://` sont acceptés. `hyprfiles --help` affiche les options disponibles.
+
+## Réglages
+
+Le fichier `$XDG_CONFIG_HOME/hyprfiles/config.json` utilise le schéma 1. Il est créé lors d’un changement de réglage. Modifier ce fichier application fermée pour contrôler son nom, l’accent ou le terminal.
+
+```json
+{
+  "version": 1,
+  "name": "HyprFiles",
+  "appearance": "hyprdesk",
+  "accent": "#b5a9ff",
+  "language": "fr",
+  "default_mode": "icons",
+  "sidebar_width": 205,
+  "inspector_width": 260,
+  "icon_size": 56,
+  "text_size": 14,
+  "restore_session": true,
+  "file_manager_dbus": false,
+  "terminal": ["foot"]
+}
+```
+
+Les apparences `dark`, `light` et `hyprdesk` sont disponibles. L’apparence Hyprdesk suit à chaud la palette et la typographie publiées. Les icônes SmartUI validées sont prioritaires quand SmartUI est actif dans Hyprdesk. Scout suit le thème d’icônes du bureau et utilise ses icônes embarquées en dernier recours. Hyprdesk publie aussi la langue, la police utilisateur, l’échelle de texte et le terminal. Les choix explicites de Scout pour la langue et le terminal restent prioritaires. Le fichier de session se trouve sous `$XDG_STATE_HOME/hyprfiles/` et les métadonnées de secours sous `$XDG_DATA_HOME/hyprfiles/`. Lorsque `file_manager_dbus` est activé, l’instance ouverte écoute `org.freedesktop.FileManager1` sur le bus de session si le nom est libre. [Spécification FileManager1](https://wiki.freedesktop.org/Specifications/file-manager-interface/)
+
+Voir la [roadmap](ROADMAP.md) pour les limites actuelles et le périmètre restant.
