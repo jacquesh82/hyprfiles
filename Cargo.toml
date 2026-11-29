@@ -6,6 +6,8 @@ resolver = "3"
 members = [
     "crates/hyprdesk-scout",
     "crates/hyprdesk-theme-client",
+    "crates/hyprdesk-preview",
+    "crates/hyprdesk-i18n",
 ]
 default-members = ["crates/hyprdesk-scout"]
 
