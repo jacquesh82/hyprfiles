@@ -1509,6 +1509,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hyprdesk-files"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "hyprdesk-i18n"
 version = "0.3.4"
 dependencies = [
@@ -1537,6 +1544,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "freedesktop-icons",
+ "hyprdesk-files",
  "hyprdesk-preview",
  "hyprdesk-theme-client",
  "iced",

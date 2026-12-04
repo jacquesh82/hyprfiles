@@ -286,6 +286,8 @@ impl<'a> Ui<'a> {
                 false
             ),
             self.glyph("up", Some(Action::Parent), "Parent folder", false),
+            // Relire le dossier affiché (F5, MLG-517).
+            self.glyph("reload", Some(Action::Reload), "Refresh", false),
         ]
         .spacing(2);
         let mut modes = row![].spacing(2);
@@ -358,7 +360,7 @@ impl<'a> Ui<'a> {
 
     fn inline_input(self, browser: &'a Browser) -> El<'a> {
         if let Some(value) = &browser.path_input {
-            row![
+            let field = row![
                 self.caption(self.tr_label("Path")),
                 text_input(self.tr_label("Edit path"), value)
                     .id(input_id(self.id, "path"))
@@ -370,7 +372,42 @@ impl<'a> Ui<'a> {
                 self.control("Cancel", Action::Dismiss),
             ]
             .spacing(10)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center);
+            // Même arbre avec ou sans propositions : le champ garde le focus
+            // quand la liste apparaît.
+            if browser.path_completions.is_empty() {
+                return column![field].into();
+            }
+            // Dossiers qui complètent la saisie (MLG-518) : Tab ou clic
+            // complète, les flèches choisissent, Entrée ouvre.
+            let mut list = column![].spacing(1);
+            for (index, completion) in browser.path_completions.iter().enumerate() {
+                let name = completion
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(completion);
+                list = list.push(
+                    self.button(
+                        row![
+                            glyph("folder", 15., self.design.accent),
+                            text(name.to_string()).size(self.size()),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        Some(Action::PathComplete(Some(index))),
+                        browser.path_pick == Some(index),
+                    )
+                    .width(Fill),
+                );
+            }
+            column![
+                field,
+                self.panel(list, self.design.raised, 9.)
+                    .padding(4)
+                    .max_width(520),
+            ]
+            .spacing(6)
             .into()
         } else {
             row![
@@ -1377,15 +1414,29 @@ impl<'a> Ui<'a> {
     }
 
     fn file_icon(self, entry: Option<&Entry>, edge: f32) -> El<'a> {
-        let name = entry.map_or(crate::desktop::QUICK_LOOK_ID, crate::desktop::icon_name);
-        if let Some(handle) = self.app.desktop.icon(name) {
+        // Même icône que le bureau hyprdesk pour le même type (MLG-515).
+        let found = match entry {
+            Some(entry) => self.app.desktop.entry_icon(entry),
+            None => self.app.desktop.icon(crate::desktop::QUICK_LOOK_ID),
+        };
+        if let Some(handle) = found {
             return widget::image(handle.clone())
                 .width(edge)
                 .height(edge)
                 .content_fit(ContentFit::Contain)
                 .into();
         }
-        file_icon(entry.map_or(Kind::File, |entry| entry.kind), edge)
+        // Rien dans le design ni le thème : l'image intégrée, la même que
+        // sur le bureau (hyprdesk_files::icons::bundled).
+        match entry {
+            Some(entry) if entry.kind != Kind::Special => svg(svg::Handle::from_memory(
+                hyprdesk_files::icons::bundled(&entry.path, entry.is_dir()),
+            ))
+            .width(edge)
+            .height(edge)
+            .into(),
+            _ => file_icon(entry.map_or(Kind::File, |entry| entry.kind), edge),
+        }
     }
 
     fn thumbnail(self, entry: &Entry, mode: Mode, edge: f32) -> El<'a> {
@@ -2426,7 +2477,7 @@ impl<'a> Ui<'a> {
                 ("Open in terminal", Action::Terminal),
                 ("Add to favorites", Action::AddFavorite),
             ]);
-            if self.app.clipboard.is_some() {
+            if self.app.can_paste() {
                 actions.push(("Paste", Action::Paste));
             }
         }
@@ -2604,7 +2655,7 @@ impl<'a> Ui<'a> {
         let place = tab.place();
         let trash = matches!(place, Place::Trash);
         let local = matches!(place, Place::Local(_));
-        let paste = local && self.app.clipboard.is_some();
+        let paste = local && self.app.can_paste();
         let item = |label, hint, action| (label, hint, action, false);
         match menu {
             Menu::Tab(index) => {
@@ -3521,13 +3572,13 @@ fn short(value: &str, limit: usize) -> String {
 
 fn file_icon<'a>(kind: Kind, edge: f32) -> El<'a> {
     let data: &'static [u8] = match kind {
-        Kind::Directory => include_bytes!("../assets/folder.svg"),
-        Kind::Image => include_bytes!("../assets/image.svg"),
-        Kind::Text => include_bytes!("../assets/text.svg"),
-        Kind::Pdf => include_bytes!("../assets/pdf.svg"),
-        Kind::Media => include_bytes!("../assets/media.svg"),
-        Kind::Archive => include_bytes!("../assets/archive.svg"),
-        Kind::Special | Kind::File => include_bytes!("../assets/file.svg"),
+        Kind::Directory => include_bytes!("../../hyprdesk-files/assets/folder.svg"),
+        Kind::Image => include_bytes!("../../hyprdesk-files/assets/image.svg"),
+        Kind::Text => include_bytes!("../../hyprdesk-files/assets/text.svg"),
+        Kind::Pdf => include_bytes!("../../hyprdesk-files/assets/pdf.svg"),
+        Kind::Media => include_bytes!("../../hyprdesk-files/assets/media.svg"),
+        Kind::Archive => include_bytes!("../../hyprdesk-files/assets/archive.svg"),
+        Kind::Special | Kind::File => include_bytes!("../../hyprdesk-files/assets/file.svg"),
     };
     svg(svg::Handle::from_memory(data))
         .width(edge)
@@ -3540,6 +3591,7 @@ fn glyph<'a>(name: &'static str, edge: f32, color: Color) -> El<'a> {
         "left" => "M19 12H5m0 0 6-6m-6 6 6 6",
         "right" => "M5 12h14m0 0-6-6m6 6-6 6",
         "up" => "M12 19V5m0 0-6 6m6-6 6 6",
+        "reload" => "M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5",
         "down" => "m6 9 6 6 6-6",
         "chevron" => "m9 6 6 6-6 6",
         "home" => "M3 10 12 3l9 7v10H3zm6 10v-6h6v6",

@@ -69,29 +69,19 @@ impl Slot {
     }
 
     pub fn select(&mut self, index: usize, extend: bool, toggle: bool) {
-        let Some(entry) = self.entries.get(index) else {
+        if index >= self.entries.len() {
             return;
-        };
-        if extend {
-            if !toggle {
-                self.selected.clear();
-            }
-            let anchor = self.anchor.unwrap_or(index).min(self.entries.len() - 1);
-            self.selected.extend(
-                self.entries[index.min(anchor)..=index.max(anchor)]
-                    .iter()
-                    .map(|item| item.path.clone()),
-            );
-        } else if toggle {
-            if !self.selected.remove(&entry.path) {
-                self.selected.insert(entry.path.clone());
-            }
-            self.anchor = Some(index);
-        } else {
-            self.selected.clear();
-            self.selected.insert(entry.path.clone());
-            self.anchor = Some(index);
         }
+        // Règle commune avec le bureau hyprdesk (crate hyprdesk-files).
+        hyprdesk_files::selection::click(
+            &self.entries,
+            |entry| entry.path.clone(),
+            index,
+            extend,
+            toggle,
+            &mut self.selected,
+            &mut self.anchor,
+        );
         self.cursor = Some(index);
     }
 }
@@ -334,6 +324,10 @@ pub struct Browser {
     pub modifiers: iced::keyboard::Modifiers,
     pub dialog: Option<Dialog>,
     pub path_input: Option<String>,
+    /// Dossiers qui complètent la barre d'adresse, et celui choisi aux
+    /// flèches (MLG-518).
+    pub path_completions: Vec<String>,
+    pub path_pick: Option<usize>,
     pub search_input: String,
     pub show_search: bool,
     pub status: Option<String>,
@@ -377,6 +371,8 @@ impl Browser {
             modifiers: iced::keyboard::Modifiers::empty(),
             dialog: None,
             path_input: None,
+            path_completions: Vec::new(),
+            path_pick: None,
             search_input: String::new(),
             show_search: false,
             status: None,
@@ -491,6 +487,10 @@ pub enum Action {
     OpenSelectedWindow,
     EditPath,
     PathInput(String),
+    /// Tab, ou clic sur une proposition (son rang) : la saisie complétée.
+    PathComplete(Option<usize>),
+    /// Flèche haut ou bas dans les propositions.
+    PathPick(isize),
     SubmitPath,
     FocusSearch,
     SearchInput(String),

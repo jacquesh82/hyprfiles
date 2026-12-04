@@ -78,6 +78,25 @@ pub enum Message {
     Admin(window::Id, u64, crate::admin::Event),
     Feedback(Option<window::Id>, Result<(), String>),
     Drop(window::Id, PathBuf),
+    /// Réponse du bureau hyprdesk à des éléments lâchés hors de la fenêtre
+    /// (MLG-515).
+    DesktopDrop(
+        window::Id,
+        Vec<PathBuf>,
+        hyprdesk_files::transfer::Keys,
+        Result<Option<hyprdesk_files::bridge::DeskTarget>, String>,
+    ),
+    /// Propositions de la barre d'adresse pour une saisie (MLG-518).
+    PathCompletions(window::Id, String, Vec<String>),
+    /// Icônes de fichiers trouvées (relevé du bureau, nom, image).
+    IconsResolved(u64, Vec<(String, Option<iced::widget::image::Handle>)>),
+    /// Le presse-papiers système porte des fichiers (`None` : injoignable).
+    ClipboardFiles(Option<bool>),
+    /// Fichiers lus du presse-papiers pour « Coller » (MLG-510).
+    Pasted(
+        window::Id,
+        Result<Option<hyprdesk_files::clipboard::Files>, String>,
+    ),
     TagsLoaded(
         window::Id,
         u64,
@@ -141,7 +160,18 @@ pub struct App {
     theme: Theme,
     pub thumbnails: Thumbnails,
     pub jobs: VecDeque<Job>,
+    /// Copie interne de Couper/Copier : ne sert que si le presse-papiers
+    /// système est injoignable (MLG-510).
     pub clipboard: Option<Clipboard>,
+    /// Le presse-papiers système porte des fichiers ; `None` : on ne sait
+    /// pas (injoignable, pas encore relevé).
+    pub clipboard_files: Option<bool>,
+    /// Fichiers coupés en train d'être collés : à leur dépôt, le
+    /// presse-papiers est vidé (ils ont changé de place).
+    pending_cut: Option<Vec<PathBuf>>,
+    /// Le bureau hyprdesk affiche l'icône d'un glissé sorti de la fenêtre
+    /// (MLG-515).
+    desk_ghost: bool,
     pub undo: Vec<Vec<Undo>>,
     pub next_id: u64,
     pub active_job: Option<u64>,
@@ -206,6 +236,9 @@ impl App {
             thumbnails: Thumbnails::default(),
             jobs: VecDeque::new(),
             clipboard: None,
+            clipboard_files: None,
+            pending_cut: None,
+            desk_ghost: false,
             undo: vec![],
             next_id: 1,
             active_job: None,
@@ -672,7 +705,7 @@ impl App {
                         self.settings.default_mode,
                     ));
                 }
-                if !windows && let Some(id) = self.target_window() {
+                if !windows && let Some(id) = self.request_window() {
                     return self.with_browser(id, |app, browser| {
                         let index = browser.pane().tabs.len();
                         browser.pane_mut().tabs.append(&mut tabs);
@@ -738,9 +771,11 @@ impl App {
                     slot.cancel = None;
                     let cursor = slot.current().map(|item| item.path.clone());
                     let reveal = tab.reveal.take();
+                    let mut icons = Task::none();
                     match result {
                         Ok(listing) => {
                             slot.entries = listing.entries;
+                            icons = app.want_entry_icons(&slot.entries);
                             slot.partial = listing.partial;
                             if !slot.selected.is_empty() {
                                 let paths: std::collections::HashSet<_> =
@@ -769,7 +804,7 @@ impl App {
                     }
                     tab.thumbnail_range = 0..0;
                     if !active {
-                        return Task::none();
+                        return icons;
                     }
                     let scroll = if reveal.is_some() {
                         app.reveal_cursor(tab, index)
@@ -781,7 +816,12 @@ impl App {
                         )
                     };
                     let thumbs = app.update_thumbnails(id, tab);
-                    Task::batch([scroll, thumbs, app.update_preview(id, browser, false)])
+                    Task::batch([
+                        scroll,
+                        thumbs,
+                        icons,
+                        app.update_preview(id, browser, false),
+                    ])
                 });
             }
             Message::Player(id, tab_id, number, event) => {
@@ -868,7 +908,73 @@ impl App {
             Message::Focused(id) => {
                 if self.browsers.contains_key(&id) {
                     self.focused = Some(id);
+                    // Des fichiers ont pu être copiés ailleurs (bureau,
+                    // autre gestionnaire) : « Coller » suit le presse-papiers.
+                    return Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(hyprdesk_files::clipboard::offers_files)
+                                .await
+                                .ok()
+                                .flatten()
+                        },
+                        Message::ClipboardFiles,
+                    );
                 }
+            }
+            Message::ClipboardFiles(files) => self.clipboard_files = files,
+            Message::PathCompletions(id, value, completions) => {
+                if let Some(browser) = self.browsers.get_mut(&id)
+                    && browser.path_input.as_deref() == Some(value.as_str())
+                {
+                    browser.path_completions = completions;
+                    browser.path_pick = None;
+                }
+            }
+            Message::IconsResolved(generation, found) => {
+                self.desktop.resolved(generation, found);
+            }
+            Message::DesktopDrop(id, paths, keys, result) => {
+                use hyprdesk_files::bridge::DeskTarget;
+                return match result {
+                    Ok(Some(DeskTarget::Folder(destination))) => self
+                        .with_browser(id, |app, browser| {
+                            app.drop_into(browser, paths, destination, keys)
+                        }),
+                    Ok(Some(DeskTarget::Trash)) => self.enqueue(Operation::Trash(paths)),
+                    // Le bureau s'en est chargé, ou n'était pas sous le
+                    // pointeur ; sans hyprdesk, un glissé hors de la fenêtre
+                    // ne mène nulle part.
+                    Ok(Some(DeskTarget::Taken)) | Ok(None) | Err(_) => Task::none(),
+                };
+            }
+            Message::Pasted(id, result) => {
+                let files = match result {
+                    Ok(files) => files,
+                    // Presse-papiers injoignable : la copie interne.
+                    Err(_) => self
+                        .clipboard
+                        .as_ref()
+                        .map(|c| hyprdesk_files::clipboard::Files {
+                            paths: c.paths.clone(),
+                            cut: c.cut,
+                        }),
+                };
+                let Some(files) = files else {
+                    self.clipboard_files = Some(false);
+                    return Task::none();
+                };
+                return self.with_browser(id, |app, browser| {
+                    let Some(destination) = local_destination(browser) else {
+                        return app.unavailable_destination(browser);
+                    };
+                    app.pending_cut = files.cut.then(|| files.paths.clone());
+                    browser.dialog = Some(Dialog::Transfer {
+                        sources: files.paths,
+                        destination,
+                        cut: files.cut,
+                    });
+                    Task::none()
+                });
             }
             Message::Resize(id, size) => {
                 if let Some(browser) = self.browsers.get_mut(&id) {
@@ -935,6 +1041,17 @@ impl App {
                 } else {
                     self.desktop = desktop;
                 }
+                // Nouveau relevé (thème, design) : les icônes des dossiers
+                // ouverts sont recherchées à nouveau.
+                let entries: Vec<crate::model::Entry> = self
+                    .browsers
+                    .values()
+                    .flat_map(|b| b.panes.iter())
+                    .flat_map(|pane| pane.tabs.iter())
+                    .flat_map(|tab| tab.slots.iter())
+                    .flat_map(|slot| slot.entries.iter().cloned())
+                    .collect();
+                return self.want_entry_icons(&entries);
             }
             Message::Opened(id, result, target) => {
                 return self.with_browser(id, |app, browser| match result {
@@ -1184,16 +1301,59 @@ impl App {
                     PointerEvent::LeftPress(at) => {
                         browser.press = at;
                         browser.drag = None;
+                        if std::mem::take(&mut self.desk_ghost) {
+                            hyprdesk_files::bridge::show_ghost(&[]);
+                        }
                     }
                     PointerEvent::Move(at) => {
                         if let Some(drag) = &mut browser.drag {
                             drag.at = at;
                             drag.active |= drag.origin.distance(at) >= Drag::THRESHOLD;
+                            // Hors de la fenêtre, l'icône est dessinée par le
+                            // bureau, au-dessus de tout (MLG-515).
+                            let out = drag.active && outside(browser.size, at);
+                            if out != self.desk_ghost {
+                                self.desk_ghost = out;
+                                hyprdesk_files::bridge::show_ghost(if out {
+                                    &drag.paths
+                                } else {
+                                    &[]
+                                });
+                            }
                         }
                     }
                     // Après les cibles de dépôt : ce qui reste n'a pas été
                     // déposé. Un appui sans glissé réduit enfin la sélection.
                     PointerEvent::LeftRelease => {
+                        if std::mem::take(&mut self.desk_ghost) {
+                            hyprdesk_files::bridge::show_ghost(&[]);
+                        }
+                        // Lâché hors de la fenêtre : peut-être sur le bureau
+                        // hyprdesk, à qui l'on demande ce qui est sous le
+                        // pointeur (MLG-515).
+                        if let Some(drag) = browser.drag.as_ref()
+                            && drag.active
+                            && outside(browser.size, drag.at)
+                        {
+                            let paths = drag.paths.clone();
+                            let keys = keys_of(browser);
+                            browser.drag = None;
+                            return Task::perform(
+                                async move {
+                                    let asked = paths.clone();
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        hyprdesk_files::bridge::ask_desktop(&asked, keys)
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r.map_err(|e| e.to_string()));
+                                    (paths, keys, result)
+                                },
+                                move |(paths, keys, result)| {
+                                    Message::DesktopDrop(id, paths, keys, result)
+                                },
+                            );
+                        }
                         if let Some(drag) = browser.drag.take()
                             && !drag.active
                             && let Some((tab, slot, index)) = drag.collapse
@@ -1318,10 +1478,39 @@ impl App {
     }
 
     fn begin(&mut self, request: Request) -> Task<Message> {
+        // Icônes lâchées depuis le bureau hyprdesk sur une fenêtre (MLG-515) :
+        // la fenêtre de ce titre, sinon la dernière active ; dans le dossier
+        // affiché, avec la règle d'un dépôt interne.
+        if let Request::Drop {
+            paths,
+            window,
+            keys,
+        } = request
+        {
+            let target = window
+                .as_deref()
+                .and_then(|title| {
+                    self.browsers
+                        .keys()
+                        .copied()
+                        .find(|&id| self.title(id) == title)
+                })
+                .or_else(|| self.target_window());
+            let Some(id) = target else {
+                return Task::none();
+            };
+            let dropped = self.with_browser(id, |app, browser| {
+                let Some(destination) = local_destination(browser) else {
+                    return app.unavailable_destination(browser);
+                };
+                app.drop_into(browser, paths, destination, keys)
+            });
+            return Task::batch([dropped, window::gain_focus(id)]);
+        }
         if matches!(
             request,
             Request::Restore | Request::Settings | Request::Plugins
-        ) && let Some(id) = self.target_window()
+        ) && let Some(id) = self.request_window()
         {
             let panel =
                 match request {
@@ -1369,8 +1558,9 @@ impl App {
             Request::Preview(path) => {
                 return self.resolve_request(vec![path], false, true, Inspection::Preview);
             }
+            Request::Drop { .. } => return Task::none(),
         };
-        if let Some(id) = self.target_window() {
+        if let Some(id) = self.request_window() {
             return self.with_browser(id, |app, browser| {
                 Task::batch([
                     window::gain_focus(id),
@@ -1421,10 +1611,33 @@ impl App {
         )
     }
 
+    /// Fenêtre qui reçoit une demande venue d'ailleurs (relance, ouverture
+    /// depuis le bureau) : une fenêtre de l'espace affiché, la plus
+    /// récemment active ; aucune → `None`, une nouvelle fenêtre s'ouvre là.
+    /// Hors de Hyprland, la dernière fenêtre active comme avant.
+    fn request_window(&self) -> Option<window::Id> {
+        let Some(titles) = crate::hyprland::titles_here() else {
+            return self.target_window();
+        };
+        let mut recent: Vec<window::Id> = self.browsers.keys().copied().collect();
+        recent.sort_unstable_by(|a, b| b.cmp(a));
+        self.focused
+            .into_iter()
+            .chain(recent)
+            .filter(|id| self.browsers.contains_key(id))
+            .find(|&id| titles.contains(&self.title(id)))
+    }
+
     fn target_window(&self) -> Option<window::Id> {
         self.focused
             .filter(|id| self.browsers.contains_key(id))
             .or_else(|| self.browsers.keys().copied().max())
+    }
+
+    /// « Coller » a de quoi coller : des fichiers dans le presse-papiers
+    /// système, ou la copie interne s'il est injoignable.
+    pub fn can_paste(&self) -> bool {
+        self.clipboard_files.unwrap_or(self.clipboard.is_some())
     }
 
     fn with_browser(
@@ -1705,7 +1918,11 @@ impl App {
         let plain = !open && !menu && !modifiers.shift() && !modifiers.control();
         // Appui simple sur un élément d'une sélection multiple : on la garde
         // pour la glisser ; relâché sans glisser, elle se réduit à lui.
-        let keep = plain && already && tab.slot().selected.len() > 1;
+        let keep = hyprdesk_files::selection::keeps_for_drag(
+            &tab.slot().selected,
+            &tab.slot().entries[index].path,
+            plain,
+        );
         if !keep && (!menu || !already) {
             tab.slot_mut().select(
                 index,
@@ -2041,10 +2258,48 @@ impl App {
                         .to_string_lossy()
                         .into_owned(),
                 );
+                browser.path_completions.clear();
+                browser.path_pick = None;
                 return focus_input(input_id(id, "path"));
             }
-            Action::PathInput(value) => browser.path_input = Some(value),
+            Action::PathInput(value) => {
+                browser.path_input = Some(value.clone());
+                return self.path_completions(id, browser, value);
+            }
+            Action::PathComplete(index) => {
+                let Some(value) = browser.path_input.clone() else {
+                    return Task::none();
+                };
+                let Some(done) = crate::complete::tab(
+                    &value,
+                    &browser.path_completions,
+                    index.or(browser.path_pick),
+                ) else {
+                    return Task::none();
+                };
+                browser.path_input = Some(done.clone());
+                let field = input_id(id, "path");
+                return Task::batch([
+                    operation::focus(field.clone()).chain(operation::move_cursor_to_end(field)),
+                    self.path_completions(id, browser, done),
+                ]);
+            }
+            Action::PathPick(delta) => {
+                browser.path_pick =
+                    crate::complete::step(browser.path_pick, browser.path_completions.len(), delta);
+            }
             Action::SubmitPath => {
+                // Une proposition choisie aux flèches : c'est elle qu'on ouvre.
+                if let (Some(input), Some(chosen)) = (
+                    browser.path_input.as_mut(),
+                    browser
+                        .path_pick
+                        .and_then(|i| browser.path_completions.get(i)),
+                ) {
+                    *input = chosen.clone();
+                }
+                browser.path_completions.clear();
+                browser.path_pick = None;
                 if let Some(value) = browser.path_input.take() {
                     if let Some((scheme, _)) = value.trim().split_once("://")
                         && let Some(protocol) =
@@ -2163,7 +2418,7 @@ impl App {
             }
             Action::DropOn(destination) => {
                 if let Some(drag) = take_drag(browser) {
-                    return self.drop_into(browser, drag.paths, destination);
+                    return self.drop_into(browser, drag.paths, destination, keys_of(browser));
                 }
             }
             Action::DropOnPane(pane) => {
@@ -2173,7 +2428,7 @@ impl App {
                     .map(|pane| pane.tab().place().clone())
                     && let Some(drag) = take_drag(browser)
                 {
-                    return self.drop_into(browser, drag.paths, destination);
+                    return self.drop_into(browser, drag.paths, destination, keys_of(browser));
                 }
             }
             Action::DropTrash => {
@@ -2223,9 +2478,10 @@ impl App {
                     })
                     .clone();
                 let hits = lasso_hits(layout, view.entries.len(), view.scroll.width, area);
-                view.selected = base;
-                view.selected
-                    .extend(hits.iter().map(|index| view.entries[*index].path.clone()));
+                view.selected = hyprdesk_files::selection::lasso(
+                    Some(&base),
+                    hits.iter().map(|index| view.entries[*index].path.clone()),
+                );
                 view.cursor = hits.last().copied();
                 view.anchor = hits.first().copied();
                 tab.active = slot;
@@ -2791,20 +3047,46 @@ impl App {
                 browser.dialog = None;
                 let paths = selected_paths(browser);
                 if !paths.is_empty() {
-                    self.clipboard = Some(Clipboard { paths, cut });
+                    // Presse-papiers système (bureau, Nautilus, Dolphin…),
+                    // et une copie interne au cas où il serait injoignable.
+                    self.clipboard = Some(Clipboard {
+                        paths: paths.clone(),
+                        cut,
+                    });
+                    self.clipboard_files = Some(true);
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                hyprdesk_files::clipboard::write(&paths, cut)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        // Une erreur ne se montre pas : la copie interne sert.
+                        |result| {
+                            if let Err(e) = result {
+                                eprintln!("hyprdesk-scout: clipboard: {e}");
+                            }
+                            Message::Noop
+                        },
+                    );
                 }
             }
             Action::Paste => {
-                if let Some(clipboard) = &self.clipboard {
-                    let Some(destination) = local_destination(browser) else {
-                        return self.unavailable_destination(browser);
-                    };
-                    browser.dialog = Some(Dialog::Transfer {
-                        sources: clipboard.paths.clone(),
-                        destination,
-                        cut: clipboard.cut,
-                    });
+                if local_destination(browser).is_none() {
+                    return self.unavailable_destination(browser);
                 }
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(hyprdesk_files::clipboard::read)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                    },
+                    move |result| Message::Pasted(id, result),
+                );
             }
             Action::Duplicate => {
                 browser.dialog = None;
@@ -2948,6 +3230,12 @@ impl App {
                     cut,
                 }) = browser.dialog.take()
                 {
+                    // Fichiers coupés collés : le presse-papiers est vidé.
+                    if cut && self.pending_cut.take().is_some_and(|p| p == sources) {
+                        self.clipboard = None;
+                        self.clipboard_files = Some(false);
+                        std::thread::spawn(hyprdesk_files::clipboard::cut_pasted);
+                    }
                     return self.enqueue(Operation::Transfer {
                         sources,
                         destination,
@@ -3277,30 +3565,15 @@ impl App {
         browser: &mut Browser,
         paths: Vec<PathBuf>,
         destination: PathBuf,
+        keys: hyprdesk_files::transfer::Keys,
     ) -> Task<Message> {
-        let sources: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|path| {
-                !destination.starts_with(path) && path.parent() != Some(destination.as_path())
-            })
-            .collect();
+        use hyprdesk_files::transfer;
+        let sources = transfer::droppable(paths, &destination);
         let Some(first) = sources.first() else {
             return Task::none();
         };
-        let modifiers = browser.modifiers;
-        let cut = if modifiers.control() {
-            false
-        } else if modifiers.shift() {
-            true
-        } else {
-            same_volume(first, &destination)
-        };
-        let conflict = sources.iter().any(|source| {
-            source
-                .file_name()
-                .is_some_and(|name| destination.join(name).symlink_metadata().is_ok())
-        });
-        if conflict {
+        let cut = transfer::cut(keys, first, &destination);
+        if transfer::conflicts(&sources, &destination) {
             browser.dialog = Some(Dialog::Transfer {
                 sources,
                 destination,
@@ -3411,6 +3684,22 @@ impl App {
         self.with_browser(id, |app, browser| {
             if key == Key::Named(Named::Escape) {
                 return app.action(id, browser, Action::Dismiss);
+            }
+            // Barre d'adresse : Tab complète, les flèches choisissent parmi
+            // les propositions (MLG-518).
+            if browser.path_input.is_some() && !modifiers.control() && !modifiers.alt() {
+                match key {
+                    Key::Named(Named::Tab) if !modifiers.shift() => {
+                        return app.action(id, browser, Action::PathComplete(None));
+                    }
+                    Key::Named(Named::ArrowDown) if !browser.path_completions.is_empty() => {
+                        return app.action(id, browser, Action::PathPick(1));
+                    }
+                    Key::Named(Named::ArrowUp) if !browser.path_completions.is_empty() => {
+                        return app.action(id, browser, Action::PathPick(-1));
+                    }
+                    _ => {}
+                }
             }
             if captured {
                 return Task::none();
@@ -3589,14 +3878,6 @@ fn take_drag(browser: &mut Browser) -> Option<Drag> {
     }
 }
 
-fn same_volume(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
-}
-
 fn selected_paths(browser: &Browser) -> Vec<PathBuf> {
     let slot = browser.tab().slot();
     slot.entries
@@ -3613,6 +3894,60 @@ fn selected_trash(browser: &Browser) -> Vec<trash::TrashItem> {
         .filter(|entry| slot.selected.contains(&entry.path))
         .filter_map(|entry| entry.trash.clone())
         .collect()
+}
+
+impl App {
+    /// Propositions pour la saisie `value` de la barre d'adresse, lues hors
+    /// du fil de l'interface (MLG-518).
+    fn path_completions(&self, id: window::Id, browser: &Browser, value: String) -> Task<Message> {
+        let cwd = browser.primary_path(&self.roots.home);
+        let home = self.roots.home.clone();
+        Task::perform(
+            async move {
+                let asked = value.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    crate::complete::complete(&asked, &cwd, &home)
+                })
+                .await
+                .unwrap_or_default();
+                (value, found)
+            },
+            move |(value, found)| Message::PathCompletions(id, value, found),
+        )
+    }
+
+    /// Icônes des éléments affichés pas encore cherchées : cherchées hors du
+    /// fil de l'interface, une fois par nom.
+    fn want_entry_icons(&mut self, entries: &[crate::model::Entry]) -> Task<Message> {
+        let names: std::collections::HashSet<String> = entries
+            .iter()
+            .flat_map(|entry| self.desktop.entry_names(entry))
+            .collect();
+        let Some(request) = self.desktop.want(names) else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || crate::desktop::resolve(request))
+                    .await
+                    .unwrap_or_default()
+            },
+            |(generation, found)| Message::IconsResolved(generation, found),
+        )
+    }
+}
+
+/// Touches tenues : Ctrl copie, Maj déplace.
+fn keys_of(browser: &Browser) -> hyprdesk_files::transfer::Keys {
+    hyprdesk_files::transfer::Keys {
+        ctrl: browser.modifiers.control(),
+        shift: browser.modifiers.shift(),
+    }
+}
+
+/// Point hors de la fenêtre (coordonnées de la fenêtre).
+fn outside(size: iced::Size, at: iced::Point) -> bool {
+    at.x < 0. || at.y < 0. || at.x > size.width || at.y > size.height
 }
 
 fn local_destination(browser: &Browser) -> Option<PathBuf> {
