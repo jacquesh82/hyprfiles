@@ -1509,6 +1509,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hyprdesk-dnd"
+version = "0.1.0"
+dependencies = [
+ "hyprdesk-files",
+ "iced",
+ "raw-window-handle",
+ "smithay-clipboard",
+ "wayland-backend",
+ "wayland-client",
+]
+
+[[package]]
 name = "hyprdesk-files"
 version = "0.1.0"
 dependencies = [
@@ -1544,6 +1556,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "freedesktop-icons",
+ "hyprdesk-dnd",
  "hyprdesk-files",
  "hyprdesk-preview",
  "hyprdesk-theme-client",
@@ -3823,8 +3836,6 @@ dependencies = [
 [[package]]
 name = "smithay-clipboard"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71704c03f739f7745053bde45fa203a46c58d25bc5c4efba1d9a60e9dba81226"
 dependencies = [
  "libc",
  "smithay-client-toolkit 0.20.0",

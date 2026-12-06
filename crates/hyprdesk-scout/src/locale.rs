@@ -328,6 +328,23 @@ impl Lang {
             "Create symbolic link" => "Créer un lien symbolique",
             "Create hard link" => "Créer un lien physique",
             "Open in terminal" => "Ouvrir dans un terminal",
+            // MLG-564 : applications et archives du menu contextuel.
+            "Open with" => "Ouvrir avec",
+            "Open with…" => "Ouvrir avec…",
+            "Compress…" => "Compresser…",
+            "Compress" => "Compresser",
+            "Extract here" => "Extraire ici",
+            "Compressing" => "Compression",
+            "Extracting" => "Extraction",
+            "Search applications" => "Chercher une application",
+            "Recommended applications" => "Applications recommandées",
+            "Other applications" => "Autres applications",
+            "No application found" => "Aucune application trouvée",
+            "Always use for this file type" => "Toujours utiliser pour ce type de fichier",
+            "Default" => "Par défaut",
+            "Unknown archive format" => {
+                "Format d’archive inconnu : .zip, .tar.gz, .tar.xz, .tar.zst ou .7z"
+            }
             "Move to Trash" => "Mettre à la corbeille",
             "Restore" => "Restaurer",
             "Delete permanently" => "Supprimer définitivement",
@@ -371,7 +388,24 @@ impl Lang {
             "Sidebar width" => "Largeur de la barre latérale",
             "Inspector width" => "Largeur de l’inspecteur",
             "Restore session" => "Restaurer la session",
+            "Window layout" => "Disposition de la fenêtre",
+            "Arrange blocks…" => "Recomposer les blocs…",
+            "Reset layout" => "Disposition d’origine",
+            "Layout" => "Disposition",
+            "Drag a block to another edge or between two others; sidebar sections reorder too. Esc to finish." => {
+                "Glissez un bloc vers un autre bord ou entre deux autres ; les sections de la barre latérale se réordonnent aussi. Échap pour terminer."
+            }
+            "Done" => "Terminé",
+            "Toolbar" => "Barre d’outils",
+            "Sidebar" => "Barre latérale",
+            "Inspector" => "Inspecteur",
+            "Status bar" => "Barre d’état",
+            "Files" => "Fichiers",
+            "Sections" => "Sections",
+            "hidden" => "masqué",
             "Default view" => "Vue par défaut",
+            "Keyboard shortcuts" => "Raccourcis clavier",
+            "Explorer" => "Explorateur",
             "Fit" => "Ajuster",
             "Rotate" => "Tourner",
             "Fullscreen" => "Plein écran",

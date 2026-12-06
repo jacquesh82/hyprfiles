@@ -35,7 +35,7 @@ L’association système `inode/directory` s’active au choix avec `bash packag
 | Fermer ou rouvrir un onglet | Ctrl+W, Ctrl+Maj+T |
 | Changer d’onglet | Ctrl+Tab, Ctrl+Maj+Tab |
 | Modifier le chemin, rechercher | Ctrl+L, Ctrl+F |
-| Historique et parent | Alt+←, Alt+→, Alt+↑ |
+| Historique et parent | Alt+←, Alt+→, Alt+↑ ou Retour arrière |
 | Fichiers cachés et favori | Ctrl+H, Ctrl+D |
 | Coup d’œil et propriétés | Espace, Alt+Entrée |
 | Renommer ou créer un dossier | F2, Ctrl+Maj+N |
@@ -44,13 +44,15 @@ L’association système `inode/directory` s’active au choix avec `bash packag
 | Palette de commandes | Ctrl+P |
 | Relancer la visite guidée | F1 |
 
+Ce tableau est le jeu **HyprFiles**. **Réglages → Raccourcis clavier** propose aussi ceux de l’**Explorateur** Windows (Retour arrière revient au dossier précédent, Alt+D ou F4 pour le chemin, Ctrl+E ou F3 pour rechercher, Ctrl+D met à la corbeille), du **Finder** (⌘ devient Ctrl : Ctrl+↑ parent, Ctrl+↓ ouvrir, Ctrl+[ et Ctrl+] pour l’historique, Entrée renomme, Ctrl+Retour arrière met à la corbeille, Ctrl+I les informations, Ctrl+Maj+. les fichiers cachés) ou de **Nautilus** (Alt+flèches, Alt+Origine pour le dossier personnel, Ctrl+I, F9 pour la barre latérale, Ctrl+1 liste et Ctrl+2 grille ; Retour arrière n’y navigue pas). Les touches du tableau restent valables quand le jeu choisi ne les reprend pas. Les menus, les bulles de la barre d’outils et la visite guidée affichent les touches du jeu choisi.
+
 En vue liste et en vue colonnes, les noms trop longs se terminent par une ellipse. Survolez un nom pour l’afficher en entier ou ouvrez ses propriétés avec Alt+Entrée.
 
 Coup d’œil ouvre une fenêtre dédiée. Espace et Échap la ferment, les flèches parcourent les fichiers et F11 alterne entre plein écran et fenêtre. Les images peuvent être tournées et agrandies. La galerie et la dernière colonne utilisent le même aperçu. Pour un dossier, l’aperçu montre son occupation : barre par catégorie de fichiers et sa légende, plus gros sous-dossiers, âge du calcul et **Actualiser**. Les rendus viennent de la crate commune du Coup d’œil de hyprdesk (`crates/hyprdesk-preview`), avec ses caches, et marchent sans hyprdesk installé : les documents de bureautique (docx, xlsx, odt, pptx…) montrent leurs premières pages, converties par LibreOffice et feuilletées par **Page** ; une page HTML est rendue par Firefox, sinon sa source s’affiche ; une vidéo montre sa vignette, un son sa pochette ou sa forme d’onde, avec durée, titre et artiste, et **Lire** les joue dans l’aperçu par libmpv. Un outil absent est nommé dans l’aperçu (installer LibreOffice, Firefox, ffmpeg ou mpv). L’occupation d’un dossier reprend le cache que partagent le Coup d’œil et le dialogue de fichiers de hyprdesk. Un binaire inconnu montre sa fiche ; son début en hexadécimal est une option des réglages (**Montrer les binaires inconnus en hexadécimal**).
 
 Dans la corbeille, le menu **Actions** propose **Restaurer**, **Supprimer définitivement** et **Vider la corbeille**. Le vidage est aussi accessible depuis l’en-tête. Une confirmation indique le nombre d’éléments avant toute suppression définitive.
 
-Saisissez une recherche puis Entrée pour parcourir le dossier courant et ses sous-dossiers. Les critères disponibles comprennent `type:pdf`, `ext:rs`, `name:rapport`, `tag:travail`, `size:>100MB`, `modified:last-week`, `content:hyprland` et `path:Documents`. Les opérateurs `AND`, `OR`, `NOT` et les guillemets sont disponibles. **Enregistrer la recherche** ajoute un dossier intelligent. Le menu **Tags** crée et assigne des tags à la sélection. Les tags utilisent les xattrs et se replient sur SQLite. Le filtre d’un tag dans la barre latérale parcourt le dossier personnel.
+Saisissez une recherche puis Entrée pour parcourir le dossier courant et ses sous-dossiers. Les critères disponibles comprennent `type:pdf`, `ext:rs`, `name:rapport`, `tag:travail`, `size:>100MB`, `modified:last-week`, `content:hyprland` et `path:Documents`. Les opérateurs `AND`, `OR`, `NOT` et les guillemets sont disponibles. **Enregistrer la recherche** ajoute un dossier intelligent. Le menu **Tags** crée et assigne des tags à la sélection. Les tags utilisent les xattrs et se replient sur SQLite. Le filtre d’un tag dans la barre latérale lit le registre des fichiers étiquetés de `tags.sqlite` (tenu à chaque pose de tag et suivi par les déplacements faits dans HyprFiles) : seul le premier filtre sous une racine parcourt le disque, pour reprendre les tags posés avant le registre.
 
 ## Visite guidée et plugins
 
@@ -110,6 +112,14 @@ Le fichier `$XDG_CONFIG_HOME/hyprfiles/config.json` utilise le schéma 1. Il est
   "accent": "#b5a9ff",
   "language": "fr",
   "default_mode": "icons",
+  "keymap": "hyprfiles",
+  "layout": {
+    "top": ["toolbar"],
+    "bottom": ["footer"],
+    "left": ["sidebar"],
+    "right": ["inspector"],
+    "sections": [0, 4, 5, 1, 2, 3]
+  },
   "sidebar_width": 205,
   "inspector_width": 260,
   "icon_size": 56,
@@ -120,6 +130,8 @@ Le fichier `$XDG_CONFIG_HOME/hyprfiles/config.json` utilise le schéma 1. Il est
 }
 ```
 
-Les apparences `dark`, `light` et `hyprdesk` sont disponibles. L’apparence Hyprdesk suit à chaud la palette et la typographie publiées. Les icônes SmartUI validées sont prioritaires quand SmartUI est actif dans Hyprdesk. Scout suit le thème d’icônes du bureau et utilise ses icônes embarquées en dernier recours. Hyprdesk publie aussi la langue, la police utilisateur, l’échelle de texte et le terminal. Les choix explicites de Scout pour la langue et le terminal restent prioritaires. Le fichier de session se trouve sous `$XDG_STATE_HOME/hyprfiles/` et les métadonnées de secours sous `$XDG_DATA_HOME/hyprfiles/`. Lorsque `file_manager_dbus` est activé, l’instance ouverte écoute `org.freedesktop.FileManager1` sur le bus de session si le nom est libre. [Spécification FileManager1](https://wiki.freedesktop.org/Specifications/file-manager-interface/)
+Les apparences `dark`, `light` et `hyprdesk` sont disponibles ; les jeux de raccourcis `hyprfiles`, `explorer`, `finder` et `nautilus`. L’apparence Hyprdesk suit à chaud la palette et la typographie publiées. Les icônes SmartUI validées sont prioritaires quand SmartUI est actif dans Hyprdesk. Scout suit le thème d’icônes du bureau et utilise ses icônes embarquées en dernier recours. Hyprdesk publie aussi la langue, la police utilisateur, l’échelle de texte et le terminal. Les choix explicites de Scout pour la langue et le terminal restent prioritaires. Le fichier de session se trouve sous `$XDG_STATE_HOME/hyprfiles/` et les métadonnées de secours sous `$XDG_DATA_HOME/hyprfiles/`. Lorsque `file_manager_dbus` est activé, l’instance ouverte écoute `org.freedesktop.FileManager1` sur le bus de session si le nom est libre. [Spécification FileManager1](https://wiki.freedesktop.org/Specifications/file-manager-interface/)
+
+**Réglages → Disposition de la fenêtre → Recomposer les blocs…** (aussi dans la palette de commandes) passe la fenêtre en mode Disposition : chaque bloc porte son nom et se glisse vers un autre bord ou entre deux autres. Les fichiers restent au centre ; la barre d’outils et la barre d’état vont en haut ou en bas, la barre latérale et l’inspecteur à gauche ou à droite, dans l’ordre voulu. Les sections de la barre latérale se réordonnent de la même façon. **Terminé** ou Échap quitte le mode, **Disposition d’origine** revient au départ. La disposition est enregistrée dans `layout` : `top`, `bottom`, `left` et `right` listent les blocs (`toolbar`, `footer`, `sidebar`, `inspector`) de haut en bas ou de gauche à droite ; `sections` ordonne les sections (0 favoris, 1 emplacements, 2 dossiers intelligents, 3 étiquettes, 4 réseau, 5 supports amovibles). Un bloc absent ou sur un bord qui ne lui convient pas reprend sa place d’origine.
 
 Voir la [roadmap](ROADMAP.md) pour les limites actuelles et le périmètre restant.

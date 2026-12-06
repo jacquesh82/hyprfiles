@@ -266,6 +266,14 @@ pub enum Dialog {
         command: TextCommand,
         value: String,
     },
+    /// « Ouvrir avec… » (MLG-564) : les éléments, leurs types, le filtre
+    /// saisi et « Toujours utiliser pour ce type ».
+    OpenWith {
+        paths: Vec<PathBuf>,
+        mimes: Vec<String>,
+        filter: String,
+        always: bool,
+    },
     Transfer {
         sources: Vec<PathBuf>,
         destination: PathBuf,
@@ -315,6 +323,8 @@ pub enum TextCommand {
     File,
     Rename,
     SaveSearch,
+    /// Nom de l'archive des éléments choisis (MLG-564).
+    Compress,
 }
 
 pub struct Browser {
@@ -339,6 +349,8 @@ pub struct Browser {
     pub press: iced::Point,
     /// Glisser-déposer en cours (ou possible : appui sur un élément).
     pub drag: Option<Drag>,
+    /// Mode Disposition : les blocs se glissent (MLG-563).
+    pub arrange: Option<crate::layout::Arrange>,
 }
 
 /// Éléments glissés depuis la vue.
@@ -381,6 +393,7 @@ impl Browser {
             pointer: iced::Point::ORIGIN,
             press: iced::Point::ORIGIN,
             drag: None,
+            arrange: None,
         }
     }
 
@@ -485,6 +498,17 @@ pub enum Action {
     OpenSelected,
     OpenSelectedTab,
     OpenSelectedWindow,
+    /// Ouvrir la sélection avec cette application (identifiant `.desktop`,
+    /// MLG-564).
+    OpenWith(String),
+    /// La liste complète des applications.
+    OpenWithDialog,
+    OpenWithFilter(String),
+    OpenWithAlways(bool),
+    /// Format choisi sous le nom de l'archive.
+    ArchiveFormat(&'static str),
+    /// Extraire les archives choisies dans leur dossier.
+    Extract,
     EditPath,
     PathInput(String),
     /// Tab, ou clic sur une proposition (son rang) : la saisie complétée.
@@ -529,6 +553,17 @@ pub enum Action {
     AdminPassword(crate::backend::Password),
     SubmitAdmin,
     Settings,
+    /// Entrer dans le mode Disposition, ou en sortir (MLG-563).
+    Arrange(bool),
+    /// Appui sur un bloc ou une section en mode Disposition.
+    ArrangeGrab(crate::layout::Piece),
+    /// Emplacement survolé pendant le glissé, puis quitté.
+    ArrangeHover(crate::layout::Spot),
+    ArrangeLeave(crate::layout::Spot),
+    /// Dépôt sur un emplacement.
+    ArrangeDrop(crate::layout::Spot),
+    /// Disposition d'origine.
+    ArrangeReset,
     Plugins,
     IndexEnabled(bool),
     BackupEnabled(bool),
@@ -569,6 +604,7 @@ pub enum Action {
     RenameTag(String),
     Appearance(crate::config::Appearance),
     DefaultMode(Mode),
+    Keymap(crate::keymap::Keymap),
     IconSize(f32),
     TextSize(f32),
     SidebarWidth(f32),

@@ -1,3 +1,4 @@
+use crate::keymap::Command;
 use crate::{
     backup::{self, Work},
     browser::*,
@@ -77,6 +78,8 @@ pub enum Message {
     Pointer(window::Id, crate::pointer::PointerEvent),
     Admin(window::Id, u64, crate::admin::Event),
     Feedback(Option<window::Id>, Result<(), String>),
+    /// Applications du poste relues (MLG-564).
+    Apps(Arc<crate::apps::Catalog>),
     Drop(window::Id, PathBuf),
     /// Réponse du bureau hyprdesk à des éléments lâchés hors de la fenêtre
     /// (MLG-515).
@@ -102,6 +105,12 @@ pub enum Message {
         u64,
         Result<std::collections::HashSet<String>, String>,
     ),
+    /// Connexion Wayland d'une fenêtre ouverte, pour ses glissés vers les
+    /// autres applications et les fichiers qu'on y lâche (MLG-561, MLG-562).
+    WlDragReady(window::Id, Option<hyprdesk_dnd::Handles>),
+    /// Glisser-déposer Wayland : fin d'un glissé parti d'ici, ou fichiers
+    /// reçus.
+    Dnd(hyprdesk_dnd::Event),
     Noop,
 }
 
@@ -152,6 +161,9 @@ pub struct App {
     pub backup_sources: Vec<PathBuf>,
     pub palette: Option<Palette>,
     pub desktop: crate::desktop::Desktop,
+    /// Applications du poste et préférences par type, pour « Ouvrir avec »
+    /// (MLG-564) ; relues à chaque fenêtre et à « Ouvrir avec… ».
+    pub apps: Arc<crate::apps::Catalog>,
     pub mounts: Vec<Mount>,
     pub network_ready: Vec<Protocol>,
     network_job: Option<NetworkJob>,
@@ -172,6 +184,12 @@ pub struct App {
     /// Le bureau hyprdesk affiche l'icône d'un glissé sorti de la fenêtre
     /// (MLG-515).
     desk_ghost: bool,
+    /// Fenêtres autour du glissé sorti de la fenêtre, relevées à sa sortie
+    /// (`Some(None)` : inconnues).
+    drag_layout: Option<Option<crate::hyprland::DragLayout>>,
+    /// Glissé Wayland en cours : fenêtre, éléments et touches, pour retomber
+    /// sur le pont du bureau si personne ne le prend.
+    wl_drag: Option<(window::Id, Vec<PathBuf>, hyprdesk_files::transfer::Keys)>,
     pub undo: Vec<Vec<Undo>>,
     pub next_id: u64,
     pub active_job: Option<u64>,
@@ -228,6 +246,7 @@ impl App {
             )
             .share(),
             desktop,
+            apps: Arc::default(),
             roots,
             settings,
             browsers: HashMap::new(),
@@ -239,6 +258,8 @@ impl App {
             clipboard_files: None,
             pending_cut: None,
             desk_ghost: false,
+            drag_layout: None,
+            wl_drag: None,
             undo: vec![],
             next_id: 1,
             active_job: None,
@@ -309,7 +330,70 @@ impl App {
         let index = browser.tab().slots.len() - 1;
         let load = self.load(id, browser.tab_mut(), index);
         self.browsers.insert(id, browser);
-        Task::batch([open.map(|_| Message::Noop), load])
+        // Dès l'ouverture : le pointeur Wayland de HyprFiles doit avoir vu
+        // l'appui qui lancera un glissé (MLG-561).
+        let ready = open.then(|id| {
+            window::run(id, |w| hyprdesk_dnd::handles(w))
+                .map(move |handles| Message::WlDragReady(id, handles))
+        });
+        Task::batch([ready, load, self.load_apps()])
+    }
+
+    /// Relit les applications du poste hors du fil de l'interface.
+    fn load_apps(&self) -> Task<Message> {
+        let locales = crate::apps::locales(self.lang.french());
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || crate::apps::Catalog::load(&locales))
+                    .await
+                    .unwrap_or_default()
+            },
+            |catalog| Message::Apps(Arc::new(catalog)),
+        )
+    }
+
+    /// Lance `app` sur ces chemins (MLG-564) ; une application en terminal
+    /// passe par le terminal choisi.
+    fn launch_app(
+        &self,
+        id: window::Id,
+        app: &crate::apps::DesktopApp,
+        paths: &[PathBuf],
+    ) -> Task<Message> {
+        let tasks = crate::apps::commands(app, paths)
+            .into_iter()
+            .filter_map(|mut argv| {
+                if app.terminal {
+                    let (program, mut args) = self.terminal_command();
+                    if program != "xdg-terminal-exec" {
+                        args.push("-e".into());
+                    }
+                    args.append(&mut argv);
+                    argv = std::iter::once(program).chain(args).collect();
+                }
+                let mut argv = argv.into_iter();
+                let program = argv.next()?;
+                Some(external(id, program, argv.collect(), None))
+            })
+            .collect::<Vec<_>>();
+        Task::batch(tasks)
+    }
+
+    /// Le terminal choisi (réglage de HyprFiles, puis du bureau), sinon
+    /// `xdg-terminal-exec`.
+    fn terminal_command(&self) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+        let terminal = if !self.settings.terminal.is_empty() {
+            self.settings.terminal.as_slice()
+        } else {
+            self.desktop
+                .preferences
+                .as_ref()
+                .map_or(&[] as &[String], |d| d.terminal.as_slice())
+        };
+        terminal.split_first().map_or_else(
+            || ("xdg-terminal-exec".into(), Vec::new()),
+            |(program, args)| (program.into(), args.iter().map(Into::into).collect()),
+        )
     }
 
     pub fn title(&self, id: window::Id) -> String {
@@ -357,6 +441,7 @@ impl App {
         if self.settings.file_manager_dbus {
             values.push(Subscription::run(crate::dbus::subscription));
         }
+        values.push(Subscription::run(hyprdesk_dnd::events).map(Message::Dnd));
         for (id, browser) in &self.browsers {
             let mut paths = browser
                 .panes
@@ -992,6 +1077,7 @@ impl App {
             Message::Close(id) => return self.close(id),
             Message::Closed(id) => {
                 self.browsers.remove(&id);
+                hyprdesk_dnd::unregister(id);
                 if let Some(look) = self.looks.remove(&id)
                     && let Some(browser) = self.browsers.get_mut(&look.browser)
                 {
@@ -1301,11 +1387,24 @@ impl App {
                     PointerEvent::LeftPress(at) => {
                         browser.press = at;
                         browser.drag = None;
+                        if let Some(arrange) = &mut browser.arrange {
+                            arrange.grab = None;
+                        }
+                        self.drag_layout = None;
+                        self.wl_drag = None;
                         if std::mem::take(&mut self.desk_ghost) {
                             hyprdesk_files::bridge::show_ghost(&[]);
                         }
                     }
                     PointerEvent::Move(at) => {
+                        if let Some(grab) = browser
+                            .arrange
+                            .as_mut()
+                            .and_then(|arrange| arrange.grab.as_mut())
+                        {
+                            grab.at = at;
+                            grab.active |= grab.origin.distance(at) >= Drag::THRESHOLD;
+                        }
                         if let Some(drag) = &mut browser.drag {
                             drag.at = at;
                             drag.active |= drag.origin.distance(at) >= Drag::THRESHOLD;
@@ -1320,17 +1419,44 @@ impl App {
                                     &[]
                                 });
                             }
+                            if !out {
+                                self.drag_layout = None;
+                            }
+                        }
+                        // Sorti au-dessus d'une autre application : un vrai
+                        // glissé Wayland, qu'elle peut prendre (MLG-561).
+                        // Au-dessus du bureau, le glissé reste interne.
+                        if let Some(drag) = browser.drag.as_ref()
+                            && drag.active
+                            && outside(browser.size, at)
+                            && self.wl_drag.is_none()
+                        {
+                            let layout = self
+                                .drag_layout
+                                .get_or_insert_with(crate::hyprland::drag_layout);
+                            if layout.as_ref().is_none_or(|l| l.over_window(at))
+                                && hyprdesk_dnd::start(id, &drag.paths)
+                            {
+                                self.wl_drag = Some((id, drag.paths.clone(), keys_of(browser)));
+                                browser.drag = None;
+                            }
                         }
                     }
                     // Après les cibles de dépôt : ce qui reste n'a pas été
                     // déposé. Un appui sans glissé réduit enfin la sélection.
                     PointerEvent::LeftRelease => {
+                        // Bloc lâché hors de tout emplacement : il reste où
+                        // il était.
+                        if let Some(arrange) = &mut browser.arrange {
+                            arrange.grab = None;
+                        }
                         if std::mem::take(&mut self.desk_ghost) {
                             hyprdesk_files::bridge::show_ghost(&[]);
                         }
                         // Lâché hors de la fenêtre : peut-être sur le bureau
                         // hyprdesk, à qui l'on demande ce qui est sous le
                         // pointeur (MLG-515).
+                        self.drag_layout = None;
                         if let Some(drag) = browser.drag.as_ref()
                             && drag.active
                             && outside(browser.size, drag.at)
@@ -1338,21 +1464,7 @@ impl App {
                             let paths = drag.paths.clone();
                             let keys = keys_of(browser);
                             browser.drag = None;
-                            return Task::perform(
-                                async move {
-                                    let asked = paths.clone();
-                                    let result = tokio::task::spawn_blocking(move || {
-                                        hyprdesk_files::bridge::ask_desktop(&asked, keys)
-                                    })
-                                    .await
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|r| r.map_err(|e| e.to_string()));
-                                    (paths, keys, result)
-                                },
-                                move |(paths, keys, result)| {
-                                    Message::DesktopDrop(id, paths, keys, result)
-                                },
-                            );
+                            return ask_desktop(id, paths, keys);
                         }
                         if let Some(drag) = browser.drag.take()
                             && !drag.active
@@ -1424,6 +1536,7 @@ impl App {
                     })
                 }));
             }
+            Message::Apps(catalog) => self.apps = catalog,
             Message::Feedback(id, Err(error)) => {
                 let target = id
                     .filter(|id| self.browsers.contains_key(id))
@@ -1468,6 +1581,43 @@ impl App {
                         Err(error) => {
                             browser.status = Some(error);
                             *common = Some(Default::default());
+                        }
+                    }
+                }
+            }
+            Message::WlDragReady(id, handles) => {
+                if let Some(handles) = handles {
+                    hyprdesk_dnd::register(id, handles);
+                }
+            }
+            // Fichiers lâchés sur une fenêtre par une autre application (ou
+            // une autre fenêtre de HyprFiles) : comme un dépôt X11, vers le
+            // dossier affiché (MLG-562).
+            Message::Dnd(hyprdesk_dnd::Event::Received { window, paths, .. }) => {
+                return Task::batch(
+                    paths
+                        .into_iter()
+                        .map(|path| Task::done(Message::Drop(window, path))),
+                );
+            }
+            Message::Dnd(outcome) => {
+                if std::mem::take(&mut self.desk_ghost) {
+                    hyprdesk_files::bridge::show_ghost(&[]);
+                }
+                match outcome {
+                    hyprdesk_dnd::Event::Received { .. } => {}
+                    hyprdesk_dnd::Event::Dropped(id) => {
+                        if self.wl_drag.as_ref().is_some_and(|(from, ..)| *from == id) {
+                            self.wl_drag = None;
+                        }
+                    }
+                    // Personne n'en a voulu : peut-être lâché sur le bureau,
+                    // qui ne parle que le pont (MLG-515).
+                    hyprdesk_dnd::Event::Refused(id) => {
+                        if let Some((from, paths, keys)) = self.wl_drag.take()
+                            && from == id
+                        {
+                            return ask_desktop(id, paths, keys);
                         }
                     }
                 }
@@ -2375,6 +2525,60 @@ impl App {
                     self.update_preview(id, browser, false),
                 ]);
             }
+            Action::Arrange(on) => {
+                browser.dialog = None;
+                browser.drag = None;
+                browser.arrange = on.then(crate::layout::Arrange::default);
+            }
+            Action::ArrangeGrab(piece) => {
+                if let Some(arrange) = &mut browser.arrange {
+                    arrange.grab = Some(crate::layout::Grab {
+                        piece,
+                        origin: browser.press,
+                        at: browser.press,
+                        active: false,
+                        target: None,
+                    });
+                }
+            }
+            Action::ArrangeHover(spot) => {
+                if let Some(grab) = browser
+                    .arrange
+                    .as_mut()
+                    .and_then(|arrange| arrange.grab.as_mut())
+                    .filter(|grab| grab.piece.accepts(spot))
+                {
+                    grab.target = Some(spot);
+                }
+            }
+            Action::ArrangeLeave(spot) => {
+                if let Some(grab) = browser
+                    .arrange
+                    .as_mut()
+                    .and_then(|arrange| arrange.grab.as_mut())
+                    .filter(|grab| grab.target == Some(spot))
+                {
+                    grab.target = None;
+                }
+            }
+            Action::ArrangeDrop(spot) => {
+                let Some(grab) = browser
+                    .arrange
+                    .as_mut()
+                    .and_then(|arrange| arrange.grab.take())
+                else {
+                    return Task::none();
+                };
+                if grab.active && self.settings.layout.place(grab.piece, spot) {
+                    return self.save_settings(id);
+                }
+            }
+            Action::ArrangeReset => {
+                if self.settings.layout != crate::layout::Layout::default() {
+                    self.settings.layout = crate::layout::Layout::default();
+                    return self.save_settings(id);
+                }
+            }
             Action::Section(index) => {
                 if let Some(section) = browser.sidebar_sections.get_mut(index) {
                     *section = !*section;
@@ -2974,6 +3178,10 @@ impl App {
                 self.settings.default_mode = value;
                 return self.save_settings(id);
             }
+            Action::Keymap(value) => {
+                self.settings.keymap = value;
+                return self.save_settings(id);
+            }
             Action::IconSize(value) => {
                 self.settings.icon_size = value;
                 browser.tab_mut().thumbnail_range = 0..0;
@@ -3019,8 +3227,16 @@ impl App {
                         };
                         entry.name.to_str().unwrap_or_default().to_owned()
                     }
+                    TextCommand::Compress => {
+                        let paths = selected_paths(browser);
+                        if paths.is_empty() || local_destination(browser).is_none() {
+                            return Task::none();
+                        }
+                        crate::archive::suggested_name(&paths)
+                    }
                     _ => String::new(),
                 };
+                browser.status = None;
                 browser.dialog = Some(Dialog::Text { command, value });
                 return focus_input(input_id(id, "form"));
             }
@@ -3033,6 +3249,16 @@ impl App {
             Action::Dismiss => {
                 if matches!(browser.dialog, Some(Dialog::Tour(_))) {
                     return self.action(id, browser, Action::TourFinish);
+                }
+                // Mode Disposition : Échap lâche le bloc saisi, puis quitte
+                // le mode.
+                if browser.dialog.is_none()
+                    && let Some(arrange) = &mut browser.arrange
+                {
+                    if arrange.grab.take().is_none() {
+                        browser.arrange = None;
+                    }
+                    return Task::none();
                 }
                 if browser.dialog.take().is_none() {
                     if browser.path_input.take().is_some()
@@ -3151,6 +3377,84 @@ impl App {
                     symbolic,
                 });
             }
+            Action::OpenWith(app_id) => {
+                let (paths, mimes, always) = match browser.dialog.take() {
+                    Some(Dialog::OpenWith {
+                        paths,
+                        mimes,
+                        always,
+                        ..
+                    }) => (paths, mimes, always),
+                    _ => (selected_paths(browser), Vec::new(), false),
+                };
+                let Some(app) = self.apps.get(&app_id).cloned() else {
+                    return Task::none();
+                };
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let launch = self.launch_app(id, &app, &paths);
+                if always && !mimes.is_empty() {
+                    let save = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                crate::apps::set_default(&mimes, &app_id).map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        move |result| Message::Feedback(Some(id), result),
+                    )
+                    .chain(self.load_apps());
+                    return Task::batch([launch, save]);
+                }
+                return launch;
+            }
+            Action::OpenWithDialog => {
+                let paths = selected_paths(browser);
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let mimes = selection_mimes(browser);
+                browser.dialog = Some(Dialog::OpenWith {
+                    paths,
+                    mimes,
+                    filter: String::new(),
+                    always: false,
+                });
+                return Task::batch([focus_input(input_id(id, "open-with")), self.load_apps()]);
+            }
+            Action::OpenWithFilter(value) => {
+                if let Some(Dialog::OpenWith { filter, .. }) = &mut browser.dialog {
+                    *filter = value;
+                }
+            }
+            Action::OpenWithAlways(value) => {
+                if let Some(Dialog::OpenWith { always, .. }) = &mut browser.dialog {
+                    *always = value;
+                }
+            }
+            Action::ArchiveFormat(format) => {
+                if let Some(Dialog::Text {
+                    command: TextCommand::Compress,
+                    value,
+                }) = &mut browser.dialog
+                {
+                    *value = crate::archive::with_format(value, format);
+                }
+                return focus_input(input_id(id, "form"));
+            }
+            Action::Extract => {
+                browser.dialog = None;
+                let archives: Vec<PathBuf> = selected_paths(browser)
+                    .into_iter()
+                    .filter(|path| crate::archive::is_archive(path) && !path.is_dir())
+                    .collect();
+                if local_destination(browser).is_none() {
+                    return self.unavailable_destination(browser);
+                }
+                return self.enqueue(Operation::Extract(archives));
+            }
             Action::Terminal => {
                 browser.dialog = None;
                 let directory = browser
@@ -3160,18 +3464,7 @@ impl App {
                     .filter(|entry| entry.is_dir() && entry.trash.is_none())
                     .map(|entry| entry.path.clone())
                     .unwrap_or_else(|| browser.primary_path(&self.roots.home));
-                let terminal = if !self.settings.terminal.is_empty() {
-                    self.settings.terminal.as_slice()
-                } else {
-                    self.desktop
-                        .preferences
-                        .as_ref()
-                        .map_or(&[] as &[String], |d| d.terminal.as_slice())
-                };
-                let (program, args) = terminal.split_first().map_or_else(
-                    || ("xdg-terminal-exec".into(), Vec::new()),
-                    |(program, args)| (program.into(), args.iter().map(Into::into).collect()),
-                );
+                let (program, args) = self.terminal_command();
                 return external(id, program, args, Some(directory));
             }
             Action::Trash => {
@@ -3375,6 +3668,21 @@ impl App {
             browser.status = Some(self.lang.get("Invalid file name").into());
             return Task::none();
         }
+        if matches!(command, TextCommand::Compress) {
+            if crate::archive::format_of(&value).is_none() {
+                browser.status = Some(self.lang.get("Unknown archive format").into());
+                return Task::none();
+            }
+            let Some(destination) = local_destination(browser) else {
+                return self.unavailable_destination(browser);
+            };
+            let sources = selected_paths(browser);
+            browser.dialog = None;
+            return self.enqueue(Operation::Compress {
+                sources,
+                archive: destination.join(value),
+            });
+        }
         let operation = match command {
             TextCommand::Folder | TextCommand::File => {
                 let Some(parent) = local_destination(browser) else {
@@ -3400,7 +3708,7 @@ impl App {
                     name: value,
                 }
             }
-            TextCommand::SaveSearch => unreachable!(),
+            TextCommand::SaveSearch | TextCommand::Compress => unreachable!(),
         };
         browser.dialog = None;
         self.enqueue(operation)
@@ -3661,6 +3969,49 @@ impl App {
         Task::batch([task, Task::stream(progress)])
     }
 
+    /// L'action d'un raccourci, selon l'endroit : dans la corbeille,
+    /// supprimer ne peut être que définitif.
+    fn command_action(&self, browser: &Browser, command: Command) -> Action {
+        let trash = matches!(browser.tab().place(), Place::Trash);
+        match command {
+            Command::Back => Action::Back,
+            Command::Forward => Action::Forward,
+            Command::Parent => Action::Parent,
+            Command::Home => Action::Navigate(Route::Local(self.roots.home.clone())),
+            Command::Open => Action::OpenSelected,
+            Command::Rename => Action::Form(TextCommand::Rename),
+            Command::Properties => Action::Properties,
+            Command::Trash | Command::Erase if trash => Action::Purge,
+            Command::Trash => Action::Trash,
+            Command::Erase => Action::Erase,
+            Command::EmptyTrash => Action::EmptyTrash,
+            Command::NewFolder => Action::Form(TextCommand::Folder),
+            Command::NewWindow => Action::NewWindow,
+            Command::NewTab => Action::NewTab,
+            Command::ReopenTab => Action::ReopenTab,
+            Command::CloseTab => Action::CloseTab(browser.pane().active),
+            Command::EditPath => Action::EditPath,
+            Command::Search => Action::FocusSearch,
+            Command::Hidden => Action::Hidden,
+            Command::SelectAll => Action::SelectAll,
+            Command::Copy => Action::Copy(false),
+            Command::Cut => Action::Copy(true),
+            Command::Paste => Action::Paste,
+            Command::Undo => Action::Undo,
+            Command::Duplicate => Action::Duplicate,
+            Command::Reload => Action::Reload,
+            Command::QuickLook => Action::QuickLook,
+            Command::Palette => Action::Palette,
+            Command::Favorite => Action::AddFavorite,
+            Command::Tour => Action::Tour,
+            Command::Actions => Action::Actions,
+            Command::View(mode) => Action::Mode(mode),
+            Command::Split => Action::Split,
+            Command::Sidebar => Action::Sidebar,
+            Command::Inspector => Action::Inspector,
+        }
+    }
+
     fn key(
         &mut self,
         id: window::Id,
@@ -3734,74 +4085,31 @@ impl App {
                 }
                 return Task::none();
             }
+            // Raccourcis du jeu choisi (MLG-559), puis le déplacement.
+            if let Some(command) = app.settings.keymap.resolve(&key, modifiers) {
+                let action = app.command_action(browser, command);
+                return app.action(id, browser, action);
+            }
+            let shift = modifiers.shift();
             let action = if modifiers.control() && !modifiers.alt() {
                 let pane = browser.pane();
-                match key.as_ref() {
-                    Key::Character("n") if modifiers.shift() => Action::Form(TextCommand::Folder),
-                    Key::Character("n") => Action::NewWindow,
-                    Key::Character("t") if modifiers.shift() => Action::ReopenTab,
-                    Key::Character("t") => Action::NewTab,
-                    Key::Character("w") => Action::CloseTab(pane.active),
+                match key {
                     Key::Named(Named::Tab) => {
                         let len = pane.tabs.len();
-                        Action::Tab(
-                            (pane.active + if modifiers.shift() { len - 1 } else { 1 }) % len,
-                        )
+                        Action::Tab((pane.active + if shift { len - 1 } else { 1 }) % len)
                     }
-                    Key::Character("1") => Action::Mode(Mode::Icons),
-                    Key::Character("2") => Action::Mode(Mode::List),
-                    Key::Character("3") => Action::Mode(Mode::Columns),
-                    Key::Character("4") => Action::Mode(Mode::Gallery),
-                    Key::Character("5") => Action::Split,
-                    Key::Character("a") => Action::SelectAll,
-                    Key::Character("c") => Action::Copy(false),
-                    Key::Character("x") => Action::Copy(true),
-                    Key::Character("v") => Action::Paste,
-                    Key::Character("z") => Action::Undo,
-                    Key::Character("l") => Action::EditPath,
-                    Key::Character("f") => Action::FocusSearch,
-                    Key::Character("h") => Action::Hidden,
-                    Key::Character("d") => Action::AddFavorite,
-                    Key::Character("p") => Action::Palette,
                     _ => return Task::none(),
                 }
-            } else if modifiers.alt() {
-                match key {
-                    Key::Named(Named::ArrowLeft) => Action::Back,
-                    Key::Named(Named::ArrowRight) => Action::Forward,
-                    Key::Named(Named::ArrowUp) => Action::Parent,
-                    Key::Named(Named::Enter) => Action::Properties,
-                    _ => return Task::none(),
-                }
+            } else if modifiers.alt() || modifiers.control() {
+                return Task::none();
             } else {
                 let mode = browser.tab().mode;
-                let shift = modifiers.shift();
                 let stride = if mode == Mode::Icons {
                     grid_columns(browser.tab().slot().scroll.width, app.settings.icon_size) as isize
                 } else {
                     1
                 };
                 match key {
-                    Key::Named(Named::Space) => Action::QuickLook,
-                    Key::Named(Named::Enter) => Action::OpenSelected,
-                    Key::Named(Named::Delete) if shift => {
-                        if matches!(browser.tab().place(), Place::Trash) {
-                            Action::Purge
-                        } else {
-                            Action::Erase
-                        }
-                    }
-                    Key::Named(Named::Delete) => {
-                        if matches!(browser.tab().place(), Place::Trash) {
-                            Action::Purge
-                        } else {
-                            Action::Trash
-                        }
-                    }
-                    Key::Named(Named::F1) => Action::Tour,
-                    Key::Named(Named::F2) => Action::Form(TextCommand::Rename),
-                    Key::Named(Named::F5) => Action::Reload,
-                    Key::Named(Named::ContextMenu) => Action::Actions,
                     Key::Named(Named::ArrowUp) => Action::MoveCursor(-stride, shift),
                     Key::Named(Named::ArrowDown) => Action::MoveCursor(stride, shift),
                     Key::Named(Named::ArrowLeft | Named::ArrowRight) if mode == Mode::Columns => {
@@ -3887,6 +4195,26 @@ fn selected_paths(browser: &Browser) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Types MIME distincts de la sélection, pour « Ouvrir avec » (MLG-564).
+pub fn selection_mimes(browser: &Browser) -> Vec<String> {
+    let slot = browser.tab().slot();
+    let mut mimes: Vec<String> = Vec::new();
+    for entry in slot
+        .entries
+        .iter()
+        .filter(|entry| entry.trash.is_none() && slot.selected.contains(&entry.path))
+    {
+        let mime = crate::apps::mime_of(&entry.path, entry.is_dir());
+        if !mimes.contains(&mime) {
+            mimes.push(mime);
+            if mimes.len() > 16 {
+                break;
+            }
+        }
+    }
+    mimes
+}
+
 fn selected_trash(browser: &Browser) -> Vec<trash::TrashItem> {
     let slot = browser.tab().slot();
     slot.entries
@@ -3938,6 +4266,28 @@ impl App {
 }
 
 /// Touches tenues : Ctrl copie, Maj déplace.
+/// Demande au bureau hyprdesk ce qui est sous le pointeur, pour des éléments
+/// lâchés hors de la fenêtre (MLG-515).
+fn ask_desktop(
+    id: window::Id,
+    paths: Vec<PathBuf>,
+    keys: hyprdesk_files::transfer::Keys,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let asked = paths.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                hyprdesk_files::bridge::ask_desktop(&asked, keys)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            (paths, keys, result)
+        },
+        move |(paths, keys, result)| Message::DesktopDrop(id, paths, keys, result),
+    )
+}
+
 fn keys_of(browser: &Browser) -> hyprdesk_files::transfer::Keys {
     hyprdesk_files::transfer::Keys {
         ctrl: browser.modifiers.control(),
@@ -4094,6 +4444,9 @@ pub fn palette_actions(lang: Lang, query: &str) -> Vec<(&'static str, Action)> {
     let query = query.trim().to_lowercase();
     let actions = [
         ("Open in terminal", Action::Terminal),
+        ("Open with…", Action::OpenWithDialog),
+        ("Compress…", Action::Form(TextCommand::Compress)),
+        ("Extract here", Action::Extract),
         ("New tab", Action::NewTab),
         ("New window", Action::NewWindow),
         ("Create folder", Action::Form(TextCommand::Folder)),
@@ -4108,6 +4461,7 @@ pub fn palette_actions(lang: Lang, query: &str) -> Vec<(&'static str, Action)> {
         ("Split view", Action::Split),
         ("Operations", Action::Jobs),
         ("Settings", Action::Settings),
+        ("Arrange blocks…", Action::Arrange(true)),
         ("Icons", Action::Mode(Mode::Icons)),
         ("List", Action::Mode(Mode::List)),
         ("Columns", Action::Mode(Mode::Columns)),

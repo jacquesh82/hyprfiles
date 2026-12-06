@@ -1,5 +1,7 @@
 mod admin;
 mod app;
+mod apps;
+mod archive;
 mod backend;
 mod backup;
 mod browser;
@@ -12,8 +14,10 @@ mod filename;
 mod fs;
 mod hyprland;
 mod ipc;
+mod keymap;
 mod keyring;
 mod lasso;
+mod layout;
 mod locale;
 mod metadata;
 mod model;

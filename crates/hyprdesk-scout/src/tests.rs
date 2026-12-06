@@ -383,6 +383,80 @@ fn tags_roundtrip_and_follow_renamed_symlinks() {
 }
 
 #[test]
+fn tag_search_reads_the_register_after_one_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("home");
+    fs::create_dir_all(root.join("deep/er")).unwrap();
+    let first = root.join("deep/er/first.txt");
+    let second = root.join("second.txt");
+    let outsider = root.join("outsider.txt");
+    for path in [&first, &second, &outsider] {
+        fs::write(path, "data").unwrap();
+    }
+    let db = temp.path().join("tags.sqlite");
+    let tag = crate::metadata::Tag::new("Work".into(), 0);
+    let store = crate::metadata::Store::open(&db, true).unwrap();
+    store
+        .toggle(std::slice::from_ref(&first), &tag.id, true)
+        .unwrap();
+    let context = scout_fs::TagSearch {
+        db: db.clone(),
+        tags: vec![tag.clone()],
+    };
+    let place = Place::Search {
+        backend: crate::plugins::SearchBackend::Direct,
+        root: root.clone(),
+        query: "tag:work".into(),
+    };
+    let names = || {
+        let mut names: Vec<_> = scout_fs::list(
+            &place,
+            false,
+            Sort::Name,
+            false,
+            &Cancel::default(),
+            Some(&context),
+        )
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name.to_string_lossy().into_owned())
+        .collect();
+        names.sort();
+        names
+    };
+    // Premier passage : parcours du disque, la racine est notée.
+    assert_eq!(names(), ["first.txt"]);
+    assert!(
+        crate::metadata::Store::open(&db, false)
+            .unwrap()
+            .tagged_under(&root.canonicalize().unwrap())
+            .is_some()
+    );
+    // Un tag posé par HyprFiles entre au registre ; un attribut écrit par un
+    // autre outil n'y est pas : la preuve que le disque n'est plus parcouru.
+    store
+        .toggle(std::slice::from_ref(&second), &tag.id, true)
+        .unwrap();
+    let raw = format!("[\"{}\"]", tag.id);
+    let foreign = rustix::fs::lsetxattr(
+        &outsider,
+        "user.hyprfiles.tags",
+        raw.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_ok();
+    assert_eq!(names(), ["first.txt", "second.txt"]);
+    // Un fichier disparu sort du registre ; un tag retiré aussi.
+    fs::remove_file(&first).unwrap();
+    store
+        .toggle(std::slice::from_ref(&second), &tag.id, false)
+        .unwrap();
+    assert!(names().is_empty());
+    let _ = foreign;
+}
+
+#[test]
 fn cross_volume_move_preserves_contents_and_xattrs() {
     use std::os::unix::fs::MetadataExt;
     let origin = tempfile::tempdir().unwrap();
@@ -1085,4 +1159,296 @@ fn windows_on_the_shown_workspace() {
     );
     assert!(crate::hyprland::titles_shown(&monitors, &clients, 12).is_empty());
     assert!(crate::hyprland::titles_shown(&serde_json::json!([]), &clients, 10).is_empty());
+}
+
+/// Glissé sorti de HyprFiles (MLG-561) : au-dessus d'une autre fenêtre
+/// affichée, il devient un glissé Wayland ; au-dessus du bureau, non.
+#[test]
+fn drag_over_another_window() {
+    let monitors = serde_json::json!([
+        { "activeWorkspace": { "name": "1" }, "specialWorkspace": { "name": "" } },
+        { "activeWorkspace": { "name": "2" }, "specialWorkspace": { "name": "" } }
+    ]);
+    let clients = serde_json::json!([
+        { "address": "0xa", "pid": 10, "at": [100, 100], "size": [800, 600],
+          "workspace": { "name": "1" }, "mapped": true, "hidden": false },
+        { "address": "0xb", "pid": 20, "at": [1000, 100], "size": [800, 600],
+          "workspace": { "name": "1" }, "mapped": true, "hidden": false },
+        { "address": "0xc", "pid": 30, "at": [100, 800], "size": [400, 200],
+          "workspace": { "name": "3" }, "mapped": true, "hidden": false }
+    ]);
+    let active = serde_json::json!({ "address": "0xa", "pid": 10, "at": [100, 100] });
+    let layout = crate::hyprland::layout_from(&monitors, &clients, &active, 10).unwrap();
+    // Sur Brave, à droite.
+    assert!(layout.over_window(iced::Point::new(950., 50.)));
+    // Sur le bureau, entre les deux.
+    assert!(!layout.over_window(iced::Point::new(850., 50.)));
+    // Sur une fenêtre d'un espace caché.
+    assert!(!layout.over_window(iced::Point::new(50., 750.)));
+    // Fenêtre active d'un autre processus : rien de sûr.
+    assert!(crate::hyprland::layout_from(&monitors, &clients, &active, 11).is_none());
+}
+
+/// Mesure locale (MLG-560) : `SCOUT_TAG_BENCH=<dossier> cargo test -- --ignored tag_bench --nocapture`.
+#[test]
+#[ignore]
+fn tag_bench() {
+    let Some(root) = std::env::var_os("SCOUT_TAG_BENCH") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("tags.sqlite");
+    let tag = crate::metadata::Tag::new("Work".into(), 0);
+    crate::metadata::Store::open(&db, true).unwrap();
+    let context = scout_fs::TagSearch {
+        db,
+        tags: vec![tag],
+    };
+    let place = Place::Search {
+        backend: crate::plugins::SearchBackend::Direct,
+        root: root.into(),
+        query: "tag:work".into(),
+    };
+    for pass in ["first scan", "register"] {
+        let start = std::time::Instant::now();
+        let listing = scout_fs::list(
+            &place,
+            false,
+            Sort::Name,
+            false,
+            &Cancel::default(),
+            Some(&context),
+        )
+        .unwrap();
+        eprintln!(
+            "{pass}: {:?}, {} found, partial {}",
+            start.elapsed(),
+            listing.entries.len(),
+            listing.partial
+        );
+    }
+}
+
+// MLG-564 : « Ouvrir avec », « Compresser… », « Extraire ici ».
+
+fn desktop_app(id: &str, name: &str, exec: &str, mimes: &[&str]) -> crate::apps::DesktopApp {
+    crate::apps::DesktopApp {
+        id: id.into(),
+        name: name.into(),
+        exec: exec.into(),
+        icon: Some("icon".into()),
+        mime_types: mimes.iter().map(|m| m.to_string()).collect(),
+        terminal: false,
+        no_display: false,
+        file: PathBuf::from(format!("/usr/share/applications/{id}.desktop")),
+    }
+}
+
+#[test]
+fn desktop_entries_parse_locale_hidden_and_other_desktops() {
+    let file = Path::new("/x/a.desktop");
+    let fr = ["fr_FR".to_string(), "fr".to_string()];
+    let text = "[Desktop Entry]\nType=Application\nName=Viewer\nName[fr]=Visionneuse\n\
+                Exec=sh -c \"echo %f\"\nMimeType=image/png;image/jpeg;\nIcon=viewer\n\
+                [Desktop Action new]\nName=Other\nExec=nothing\n";
+    let app = crate::apps::parse(text, "a", file, &fr, &[]).unwrap();
+    assert_eq!(app.name, "Visionneuse");
+    assert_eq!(app.mime_types, ["image/png", "image/jpeg"]);
+    assert_eq!(
+        crate::apps::parse(text, "a", file, &[], &[]).unwrap().name,
+        "Viewer"
+    );
+    let hidden = text.replace("Icon=viewer", "Hidden=true");
+    assert!(crate::apps::parse(&hidden, "a", file, &[], &[]).is_none());
+    let gnome = text.replace("Icon=viewer", "OnlyShowIn=GNOME;");
+    assert!(crate::apps::parse(&gnome, "a", file, &[], &["Hyprland".into()]).is_none());
+    let missing = text.replace("Exec=sh", "Exec=no-such-program-mlg564");
+    assert!(crate::apps::parse(&missing, "a", file, &[], &[]).is_none());
+}
+
+#[test]
+fn exec_field_codes_expand_per_file_or_as_list() {
+    let paths = [PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/c.png")];
+    let quoted = desktop_app("v", "V", "viewer --title \"%c here\" %f", &[]);
+    assert_eq!(
+        crate::apps::split_exec(&quoted.exec),
+        ["viewer", "--title", "%c here", "%f"]
+    );
+    // %f : une commande par fichier.
+    let runs = crate::apps::commands(&quoted, &paths);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0],
+        ["viewer", "--title", "V here", "/tmp/a b.png"].map(OsString::from)
+    );
+    // %U : une seule commande, des URI.
+    let list = desktop_app("l", "L", "browser %U %i", &[]);
+    let runs = crate::apps::commands(&list, &paths);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0][1], OsString::from("file:///tmp/a%20b.png"));
+    assert_eq!(&runs[0][3..], ["--icon", "icon"].map(OsString::from));
+    // Sans code : les chemins à la fin.
+    let bare = desktop_app("b", "B", "editor --new", &[]);
+    assert_eq!(
+        crate::apps::commands(&bare, &paths)[0],
+        ["editor", "--new", "/tmp/a b.png", "/tmp/c.png"].map(OsString::from)
+    );
+}
+
+#[test]
+fn open_with_order_follows_mimeapps_then_declared_types() {
+    let catalog = crate::apps::Catalog::with(
+        vec![
+            desktop_app("editor", "Editor", "editor %F", &["text/plain"]),
+            desktop_app(
+                "viewer",
+                "Viewer",
+                "viewer %F",
+                &["image/png", "image/jpeg"],
+            ),
+            desktop_app("paint", "Paint", "paint %F", &["image/*"]),
+            desktop_app("gone", "Gone", "gone %F", &["image/png"]),
+        ],
+        &[
+            "[Added Associations]\nimage/png=gone.desktop;\n\n[Default Applications]\nimage/png=paint.desktop\n\n\
+           [Removed Associations]\nimage/png=gone.desktop;\n",
+        ],
+    );
+    let ids = |mimes: &[&str]| -> Vec<String> {
+        let mimes: Vec<String> = mimes.iter().map(|m| m.to_string()).collect();
+        catalog
+            .for_mimes(&mimes)
+            .into_iter()
+            .map(|a| a.id.clone())
+            .collect()
+    };
+    // Par défaut d'abord, même déclaré après Added ; retiré écarté ;
+    // motif image/* retenu.
+    assert_eq!(ids(&["image/png"]), ["paint", "viewer"]);
+    assert_eq!(ids(&["image/png", "image/jpeg"]), ["paint", "viewer"]);
+    // Un autre texte s'ouvre avec ce qui ouvre text/plain.
+    assert_eq!(ids(&["text/x-rust"]), ["editor"]);
+    assert!(ids(&["image/png", "text/plain"]).is_empty());
+}
+
+#[test]
+fn set_default_rewrites_only_the_wanted_lines() {
+    let before = "[Added Associations]\ntext/plain=vim.desktop;code.desktop;\n\n[Default Applications]\ntext/html=brave.desktop\n";
+    let after = crate::apps::with_default(before, &["text/plain".into()], "code");
+    assert!(after.contains("text/plain=code.desktop;vim.desktop;\n"));
+    assert!(
+        after.contains(
+            "[Default Applications]\ntext/html=brave.desktop\ntext/plain=code.desktop;\n"
+        )
+    );
+    let fresh = crate::apps::with_default("", &["image/png".into()], "viewer");
+    assert_eq!(
+        fresh,
+        "[Default Applications]\nimage/png=viewer.desktop;\n\n[Added Associations]\nimage/png=viewer.desktop;\n"
+    );
+}
+
+#[test]
+fn archive_names_and_formats() {
+    use crate::archive::{format_of, stem, with_format};
+    assert_eq!(format_of("Photos.tar.gz"), Some(".tar.gz"));
+    assert_eq!(format_of(".zip"), None);
+    assert_eq!(with_format("Photos.tar.gz", ".7z"), "Photos.7z");
+    assert_eq!(with_format("Photos", ".zip"), "Photos.zip");
+    assert_eq!(stem("Backup.TAR.XZ"), Some("Backup"));
+    assert_eq!(stem("notes.txt"), None);
+    assert_eq!(
+        crate::archive::suggested_name(&[PathBuf::from("/nowhere/photo.jpg")]),
+        "photo.zip"
+    );
+}
+
+#[test]
+fn compress_then_extract_roundtrips_without_overwriting() {
+    if crate::archive::writable().is_empty() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/inner.txt"), "inner").unwrap();
+    fs::write(root.join("-dash.txt"), "dash").unwrap();
+    fs::write(root.join("Archive.zip"), "taken").unwrap();
+    let sources = vec![root.join("dir"), root.join("-dash.txt")];
+    for format in crate::archive::writable() {
+        let name = crate::archive::with_format("Archive", format);
+        let outcome = operations::execute(
+            Operation::Compress {
+                sources: sources.clone(),
+                archive: root.join(&name),
+            },
+            &Cancel::default(),
+            |_| {},
+        );
+        assert!(outcome.errors.is_empty(), "{format}: {:?}", outcome.errors);
+        // Le nom pris n'est pas écrasé.
+        assert_eq!(
+            fs::read_to_string(root.join("Archive.zip")).unwrap(),
+            "taken"
+        );
+        let placed = if format == ".zip" {
+            root.join("Archive (2).zip")
+        } else {
+            root.join(&name)
+        };
+        assert!(placed.is_file(), "{format}: {placed:?}");
+        let out = tempfile::tempdir().unwrap();
+        let copy = out.path().join(placed.file_name().unwrap());
+        fs::copy(&placed, &copy).unwrap();
+        let outcome = operations::execute(
+            Operation::Extract(vec![copy.clone()]),
+            &Cancel::default(),
+            |_| {},
+        );
+        assert!(outcome.errors.is_empty(), "{format}: {:?}", outcome.errors);
+        // Deux éléments à la racine : un dossier au nom de l'archive.
+        let folder = out
+            .path()
+            .join(crate::archive::stem(&copy.file_name().unwrap().to_string_lossy()).unwrap());
+        assert_eq!(
+            fs::read_to_string(folder.join("dir/inner.txt")).unwrap(),
+            "inner",
+            "{format}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("-dash.txt")).unwrap(),
+            "dash",
+            "{format}"
+        );
+        // Rien ne traîne.
+        let leftovers: Vec<_> = fs::read_dir(out.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".hyprfiles"))
+            .collect();
+        assert!(leftovers.is_empty(), "{format}");
+        fs::remove_file(&placed).unwrap();
+    }
+    // Une seule entrée : posée telle quelle.
+    let outcome = operations::execute(
+        Operation::Compress {
+            sources: vec![root.join("dir")],
+            archive: root.join("solo.tar.gz"),
+        },
+        &Cancel::default(),
+        |_| {},
+    );
+    assert!(outcome.errors.is_empty());
+    let out = tempfile::tempdir().unwrap();
+    fs::rename(root.join("solo.tar.gz"), out.path().join("solo.tar.gz")).unwrap();
+    fs::create_dir(out.path().join("dir")).unwrap();
+    operations::execute(
+        Operation::Extract(vec![out.path().join("solo.tar.gz")]),
+        &Cancel::default(),
+        |_| {},
+    );
+    assert_eq!(
+        fs::read_to_string(out.path().join("dir (2)/inner.txt")).unwrap(),
+        "inner"
+    );
 }
