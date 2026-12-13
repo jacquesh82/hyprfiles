@@ -35,9 +35,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod archive;
 mod arrange;
+mod chooser;
 mod dialogs;
 mod inspector;
+#[cfg(test)]
+pub(crate) use inspector::path_segments;
 mod menus;
 mod quicklook;
 mod services;
@@ -61,6 +65,8 @@ pub fn view(app: &App, id: window::Id) -> Element<'_, Message> {
         .into()
     } else if let Some(look) = app.looks.get(&id) {
         ui.quicklook(look)
+    } else if let Some(view) = app.archives.get(&id) {
+        container(ui.archive(view)).padding(8).into()
     } else {
         Space::new().into()
     }
@@ -269,6 +275,9 @@ impl<'a> Ui<'a> {
             body = body.push(self.inline_input(browser));
         }
         body = body.push(middle).extend(self.edge(browser, Edge::Bottom));
+        if let Some(chooser) = &browser.chooser {
+            body = body.push(self.chooser_bar(chooser));
+        }
         let base: El<'a> = container(body)
             .padding([9, 10])
             .width(Fill)
@@ -349,6 +358,7 @@ fn glyph<'a>(name: &'static str, edge: f32, color: Color) -> El<'a> {
         "down" => "m6 9 6 6 6-6",
         "chevron" => "m9 6 6 6-6 6",
         "home" => "M3 10 12 3l9 7v10H3zm6 10v-6h6v6",
+        "recent" => "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 7v5l3 2",
         "folder" => "M3 7h7l2 2h9v11H3z",
         "file" => "M6 3h8l4 4v14H6zm8 0v5h4M9 12h6m-6 4h6",
         "grid" => "M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z",

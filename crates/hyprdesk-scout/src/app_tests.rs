@@ -522,3 +522,303 @@ fn the_header_menu_shows_and_hides_columns() {
     bench.act(Action::Tab(TabAction::ResetColumns));
     assert_eq!(bench.app.settings.list_columns, ListColumns::default());
 }
+
+// MLG-579 : le chemin des Informations, cliquable.
+
+#[test]
+fn the_info_path_splits_into_folders_that_reveal_the_next_step() {
+    let segments = crate::ui::path_segments(Path::new("/home/me/video/clip.mp4"));
+    let labels: Vec<_> = segments.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(labels, ["/", "home/", "me/", "video/", "clip.mp4"]);
+    let targets: Vec<_> = segments.iter().map(|(_, target)| target.clone()).collect();
+    assert_eq!(
+        targets,
+        [
+            PathBuf::from("/home"),
+            PathBuf::from("/home/me"),
+            PathBuf::from("/home/me/video"),
+            PathBuf::from("/home/me/video/clip.mp4"),
+            PathBuf::from("/home/me/video/clip.mp4"),
+        ]
+    );
+    assert_eq!(
+        crate::ui::path_segments(Path::new("/")),
+        [("/".to_owned(), PathBuf::from("/"))]
+    );
+}
+
+#[test]
+fn a_path_segment_opens_its_folder_with_the_item_selected() {
+    let mut bench = Bench::new();
+    let sub = bench.folder.join("sub");
+    bench.act(Action::Nav(NavAction::Navigate(
+        crate::browser::Route::Local(sub.clone()),
+    )));
+    assert_eq!(bench.browser().tab().place(), &Place::Local(sub.clone()));
+    bench.act(Action::Panel(PanelAction::Properties));
+    assert!(matches!(bench.browser().dialog, Some(Dialog::Properties)));
+    let target = bench.folder.join("b.txt");
+    bench.act(Action::Nav(NavAction::Reveal(target.clone())));
+    let browser = bench.browser();
+    assert!(browser.dialog.is_none(), "Informations refermées");
+    assert_eq!(browser.tab().place(), &Place::Local(bench.folder.clone()));
+    assert_eq!(browser.tab().reveal.as_ref(), Some(&target));
+    assert_eq!(browser.tab().back.last(), Some(&Place::Local(sub)));
+}
+
+// MLG-582 : sommes de contrôle des Informations.
+
+#[test]
+fn checksums_start_on_demand_or_on_a_pasted_sum_and_land_in_the_tab() {
+    use crate::browser::PeekAction;
+    let mut bench = Bench::new();
+    bench.click("a.txt");
+    let path = bench.folder.join("a.txt");
+    // Une saisie qui n'est pas une somme ne lance rien.
+    bench.act(Action::Peek(PeekAction::ChecksumExpected("abc".into())));
+    let state = bench.browser().tab().checksums.clone().unwrap();
+    assert_eq!((state.path.as_path(), state.busy), (path.as_path(), false));
+    assert_eq!(state.expected, "abc");
+    // Une somme collée lance le calcul, la saisie gardée.
+    let sum = "0".repeat(64);
+    bench.act(Action::Peek(PeekAction::ChecksumExpected(sum.clone())));
+    let tab = bench.browser().tab();
+    let state = tab.checksums.clone().unwrap();
+    assert!(state.busy && state.expected == sum);
+    let generation = tab.checksum_generation;
+    let tab_id = tab.id;
+    // Un résultat d'un calcul périmé est écarté.
+    let _ = bench.app.update(Message::Checksummed {
+        window: bench.id,
+        tab: tab_id,
+        generation: generation + 1,
+        path: path.clone(),
+        result: Ok(vec![]),
+    });
+    assert!(bench.browser().tab().checksums.as_ref().unwrap().busy);
+    let sums = vec![(crate::checksum::Algo::Sha256, "1".repeat(64))];
+    let _ = bench.app.update(Message::Checksummed {
+        window: bench.id,
+        tab: tab_id,
+        generation,
+        path,
+        result: Ok(sums.clone()),
+    });
+    let state = bench.browser().tab().checksums.clone().unwrap();
+    assert!(!state.busy);
+    assert_eq!(state.result, Some(Ok(sums)));
+    // Plugin coupé : les sommes s'effacent et « Calculer » ne fait rien.
+    bench.act(Action::Service(
+        crate::browser::ServiceAction::ChecksumEnabled(false),
+    ));
+    assert!(bench.browser().tab().checksums.is_none());
+    bench.act(Action::Peek(PeekAction::Checksum));
+    assert!(bench.browser().tab().checksums.is_none());
+}
+
+// MLG-583 : le bouton ⋯ ouvre un menu, plus une fenêtre.
+
+#[test]
+fn the_actions_button_opens_a_menu_that_escape_closes() {
+    let mut bench = Bench::new();
+    bench.act(Action::Shell(crate::browser::ShellAction::Actions));
+    assert!(matches!(
+        bench.browser().dialog,
+        Some(Dialog::Context {
+            menu: Menu::Actions,
+            ..
+        })
+    ));
+    bench.act(Action::Panel(PanelAction::Dismiss));
+    assert!(bench.browser().dialog.is_none());
+}
+
+// MLG-585 : barre d'état.
+
+#[test]
+fn the_status_summary_counts_folders_files_and_the_selected_size() {
+    let mut bench = Bench::new();
+    bench.click("a.txt");
+    bench.modifiers(Modifiers::CTRL);
+    bench.click("b.txt");
+    bench.modifiers(Modifiers::empty());
+    let slot = bench.browser().tab().slot();
+    let summary = crate::status::summary(&slot.entries, &slot.selected);
+    assert_eq!((summary.folders, summary.files), (1, 5));
+    assert_eq!((summary.selected, summary.selected_folders), (2, 0));
+    assert_eq!(
+        summary.selected_size,
+        ("a.txt".len() + "b.txt".len()) as u64
+    );
+    let (free, total) = crate::status::free_space(&bench.folder).unwrap();
+    assert!(total > 0 && free <= total);
+    assert!(crate::status::free_space(Path::new("/nonexistent/hyprfiles")).is_none());
+}
+
+#[test]
+fn free_space_lands_only_on_the_place_still_shown() {
+    let mut bench = Bench::new();
+    let tab = bench.browser().tab().id;
+    let other = bench.folder.join("sub");
+    for (path, kept) in [(other, false), (bench.folder.clone(), true)] {
+        let _ = bench.app.update(Message::FreeSpace {
+            window: bench.id,
+            tab,
+            path,
+            space: Some((1, 2)),
+        });
+        assert_eq!(bench.browser().tab().free_space.is_some(), kept);
+    }
+}
+
+// MLG-586 : archive chiffrée, mot de passe demandé puis extraction reprise.
+
+#[test]
+fn a_locked_archive_opens_the_password_window_and_retries_with_it() {
+    use crate::{backend::Password, browser::FileAction, operations::Operation};
+    let mut bench = Bench::new();
+    let archive = bench.folder.join("locked.7z");
+    let outcome = crate::operations::Outcome {
+        locked: vec![archive.clone()],
+        wrong_password: true,
+        ..Default::default()
+    };
+    let _ = bench.app.update(Message::JobDone(0, outcome));
+    assert!(matches!(
+        &bench.browser().dialog,
+        Some(Dialog::Unlock { archives, wrong: true, .. }) if *archives == vec![archive.clone()]
+    ));
+    // Vide : rien ne part, la fenêtre reste.
+    bench.act(Action::File(FileAction::SubmitUnlock));
+    assert!(matches!(
+        bench.browser().dialog,
+        Some(Dialog::Unlock { .. })
+    ));
+    bench.act(Action::File(FileAction::UnlockPassword(Password::new(
+        "pw".into(),
+    ))));
+    let jobs = bench.app.jobs.len();
+    bench.act(Action::File(FileAction::SubmitUnlock));
+    assert!(bench.browser().dialog.is_none());
+    assert_eq!(bench.app.jobs.len(), jobs + 1);
+    assert!(matches!(
+        &bench.app.jobs.back().unwrap().operation,
+        Operation::Extract { archives, password: Some(p) } if *archives == vec![archive] && p.get() == "pw"
+    ));
+}
+
+// MLG-590 puis MLG-592 : plugin Compression, une archive ouverte (double
+// clic, Entrée) montre son contenu ; plugin coupé, l'application par défaut.
+
+#[test]
+fn opening_an_archive_shows_its_content_when_the_compression_plugin_is_on() {
+    use crate::archive_content::{Listing, Member};
+    use crate::browser::{Action, ArchiveAction, ArchiveState};
+    use crate::operations::Operation;
+    let mut bench = Bench::new();
+    let archive = bench.folder.join("photos.tar.gz");
+    std::fs::write(&archive, b"x").unwrap();
+    let open = |bench: &mut Bench| {
+        let entry = crate::fs::entry(archive.clone()).unwrap();
+        let _ = bench.app.update(Message::Opened(
+            bench.id,
+            Ok(entry),
+            crate::app::OpenTarget::Current,
+        ));
+    };
+    assert!(bench.app.settings.plugins.archive);
+    let jobs = bench.app.jobs.len();
+    open(&mut bench);
+    // Une fenêtre d'archive, rien d'extrait d'office ; rouverte : la même.
+    assert_eq!(bench.app.jobs.len(), jobs);
+    assert_eq!(bench.app.archives.len(), 1);
+    open(&mut bench);
+    assert_eq!(bench.app.archives.len(), 1);
+    let (&window, view) = bench.app.archives.iter().next().unwrap();
+    assert_eq!(view.path, archive);
+    assert_eq!(view.destination, bench.folder.display().to_string());
+    assert!(matches!(view.state, ArchiveState::Loading));
+    // Liste lue : un dossier seul à la racine se déplie.
+    let member = |path: &str, folder: bool| Member {
+        raw: path.into(),
+        path: path.into(),
+        folder,
+        size: 3,
+        ..Default::default()
+    };
+    let generation = view.generation;
+    let _ = bench.app.update(Message::ArchiveListed(
+        window,
+        generation,
+        Ok(Listing {
+            members: vec![
+                member("photos", true),
+                member("photos/a.jpg", false),
+                member("photos/b.jpg", false),
+            ],
+            truncated: false,
+        }),
+    ));
+    assert!(bench.app.archives[&window].expanded.contains("photos"));
+    let act = |bench: &mut Bench, action: ArchiveAction| {
+        let _ = bench
+            .app
+            .update(Message::Act(window, Action::Archive(action)));
+    };
+    // Tout coché, puis un fichier retiré : l'autre seul s'extrait.
+    act(&mut bench, ArchiveAction::All(true));
+    act(
+        &mut bench,
+        ArchiveAction::Check("photos/a.jpg".into(), false),
+    );
+    let target = bench.folder.join("out");
+    act(
+        &mut bench,
+        ArchiveAction::Destination(target.display().to_string()),
+    );
+    act(&mut bench, ArchiveAction::Extract(true));
+    assert_eq!(bench.app.jobs.len(), jobs + 1);
+    assert!(matches!(
+        &bench.app.jobs.back().unwrap().operation,
+        Operation::ExtractPart { archive: a, members, destination, password: None }
+            if *a == archive
+                && *members == vec![("photos/b.jpg".to_string(), "photos/b.jpg".to_string())]
+                && *destination == target
+    ));
+    // Plugin coupé : l'application par défaut s'en charge.
+    bench.app.settings.plugins.archive = false;
+    let _ = bench.app.update(Message::Closed(window));
+    open(&mut bench);
+    assert!(bench.app.archives.is_empty());
+}
+
+#[test]
+fn extraction_destination_expands_home_and_refuses_a_relative_path() {
+    use crate::app::archive::destination_path;
+    let home = std::path::Path::new("/home/u");
+    assert_eq!(
+        destination_path(" ~/Téléchargements ", home),
+        Some("/home/u/Téléchargements".into())
+    );
+    assert_eq!(destination_path("~", home), Some("/home/u".into()));
+    assert_eq!(destination_path("/srv/x", home), Some("/srv/x".into()));
+    assert_eq!(destination_path("relatif", home), None);
+    assert_eq!(destination_path("", home), None);
+}
+
+// MLG-595 : double clic sur une image ou une vidéo, le Coup d'œil ; un son
+// ou un document gardent leur application.
+#[test]
+fn quick_look_takes_pictures_and_videos_only() {
+    let bench = Bench::new();
+    let kind = |name: &str| {
+        let path = bench.folder.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        crate::app::is_picture_or_video(&crate::fs::entry(path).unwrap())
+    };
+    assert!(bench.app.settings.quick_look_media);
+    assert!(kind("photo.JPG"));
+    assert!(kind("film.mkv"));
+    assert!(!kind("chanson.flac"));
+    assert!(!kind("notes.txt"));
+}

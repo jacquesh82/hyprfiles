@@ -9,7 +9,7 @@ use crate::{
     locale::Lang,
     model::{Entry, Kind, Mode, Place, display_name, encode_path, parse_path, valid_name},
     network::{self, NetworkForm},
-    operations::{self, Collision, Operation, Outcome, Undo},
+    operations::{self, Collision, Operation, Outcome, Step},
     plugins::{self, Protocol, SearchBackend},
     preview::{self, Preview, Thumbnails},
     udisks::{self, Change as VolumeChange, Volume, VolumeId},
@@ -28,6 +28,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+pub(crate) mod archive;
+mod chooser;
 mod files;
 mod nav;
 mod net;
@@ -72,6 +74,21 @@ pub enum Message {
         generation: u64,
         path: PathBuf,
         result: Result<crate::occupancy::Occupancy, crate::occupancy::Failure>,
+    },
+    /// Place libre du volume d'un dossier (MLG-585).
+    FreeSpace {
+        window: window::Id,
+        tab: u64,
+        path: PathBuf,
+        space: Option<(u64, u64)>,
+    },
+    /// Les sommes de contrôle calculées (MLG-582).
+    Checksummed {
+        window: window::Id,
+        tab: u64,
+        generation: u64,
+        path: PathBuf,
+        result: Result<crate::checksum::Sums, String>,
     },
     Thumbnails {
         window: window::Id,
@@ -124,7 +141,19 @@ pub enum Message {
         Result<Vec<operations::TrashSnapshotItem>, String>,
     ),
     Begin(Request),
+    /// Le portail a renoncé au choix de cette fenêtre (MLG-597).
+    ChooserGone(window::Id),
+    /// Fenêtre de choix ouverte : ses poignées Wayland, pour la rattacher à
+    /// l'application (MLG-600).
+    ChooserWindow(window::Id, Option<hyprdesk_dnd::Handles>),
     Opened(window::Id, Result<Entry, String>, OpenTarget),
+    /// Contenu d'une archive lu pour sa fenêtre (MLG-592) : fenêtre,
+    /// lecture, résultat.
+    ArchiveListed(
+        window::Id,
+        u64,
+        Result<crate::archive_content::Listing, archive::ListError>,
+    ),
     RequestReady(Vec<(Place, Option<PathBuf>)>, bool, Inspection),
     JobProgress(u64, operations::Progress),
     JobDone(u64, Outcome),
@@ -203,6 +232,8 @@ pub struct App {
     pub lang: Lang,
     pub browsers: HashMap<window::Id, Browser>,
     pub looks: HashMap<window::Id, Look>,
+    /// Fenêtres d'archive (MLG-592).
+    pub archives: HashMap<window::Id, crate::browser::ArchiveView>,
     pub user_dirs: Vec<(String, PathBuf)>,
     pub palette: Option<Palette>,
     pub desktop: crate::desktop::Desktop,
@@ -223,7 +254,15 @@ pub struct App {
     pub clip: ClipState,
     /// Glissé sorti de la fenêtre (bureau hyprdesk, autres applications).
     drag_out: DragOut,
-    pub undo: Vec<Vec<Undo>>,
+    /// Historique (MLG-602) : ce qu'Annuler défait, ce que Rétablir refait.
+    pub undo: Vec<Vec<Step>>,
+    /// HyprTerm présent (MLG-593) ; « Autre commande… » choisie dans le
+    /// plugin Terminal, le temps de la saisir.
+    pub hyprterm: bool,
+    pub terminal_custom: bool,
+    /// Le texte de la commande tel que saisi (ses espaces compris).
+    pub terminal_draft: Option<String>,
+    pub redo: Vec<Vec<Step>>,
     pub next_id: u64,
     pub active_job: Option<u64>,
     io: Arc<tokio::sync::Semaphore>,
@@ -286,10 +325,15 @@ impl App {
             settings,
             browsers: HashMap::new(),
             looks: HashMap::new(),
+            archives: HashMap::new(),
             palette,
             thumbnails: Thumbnails::default(),
             jobs: VecDeque::new(),
             undo: vec![],
+            redo: vec![],
+            hyprterm: crate::preview::executable(crate::terminal::KNOWN[0].program),
+            terminal_custom: false,
+            terminal_draft: None,
             next_id: 1,
             active_job: None,
             io: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -350,8 +394,24 @@ impl App {
     }
 
     fn new_browser(&mut self, tabs: Vec<Tab>, active: usize) -> Task<Message> {
-        let (id, open) = window::open(window_settings(START_SIZE, crate::desktop::APP_ID));
-        let mut browser = Browser::new(Pane::new(tabs, active), START_SIZE);
+        self.open_browser(tabs, active, START_SIZE, crate::desktop::APP_ID, |_| {
+            Task::none()
+        })
+    }
+
+    /// Ouvre une fenêtre de fichiers ; `then` part une fois la fenêtre là
+    /// (un focus donné avant serait perdu).
+    fn open_browser(
+        &mut self,
+        tabs: Vec<Tab>,
+        active: usize,
+        size: Size,
+        app_id: &str,
+        then: impl FnOnce(window::Id) -> Task<Message>,
+    ) -> Task<Message> {
+        let (id, open) = window::open(window_settings(size, app_id));
+        let then = then(id);
+        let mut browser = Browser::new(Pane::new(tabs, active), size);
         browser.status = self.startup_error.take();
         if std::mem::take(&mut self.tour_offer) && browser.status.is_none() {
             browser.dialog = Some(Dialog::Tour(0));
@@ -361,10 +421,12 @@ impl App {
         self.browsers.insert(id, browser);
         // Dès l'ouverture : le pointeur Wayland de HyprFiles doit avoir vu
         // l'appui qui lancera un glissé (MLG-561).
-        let ready = open.then(|id| {
-            window::run(id, |w| hyprdesk_dnd::handles(w))
-                .map(move |handles| Message::WlDragReady(id, handles))
-        });
+        let ready = open
+            .then(|id| {
+                window::run(id, |w| hyprdesk_dnd::handles(w))
+                    .map(move |handles| Message::WlDragReady(id, handles))
+            })
+            .chain(then);
         Task::batch([ready, load, self.load_apps()])
     }
 
@@ -393,11 +455,9 @@ impl App {
             .into_iter()
             .filter_map(|mut argv| {
                 if app.terminal {
-                    let (program, mut args) = self.terminal_command();
-                    if program != "xdg-terminal-exec" {
-                        args.push("-e".into());
-                    }
-                    args.append(&mut argv);
+                    let run: Vec<std::ffi::OsString> = std::mem::take(&mut argv);
+                    let (program, args) =
+                        crate::terminal::command(&self.terminal_line(), None, &run);
                     argv = std::iter::once(program).chain(args).collect();
                 }
                 let mut argv = argv.into_iter();
@@ -408,26 +468,34 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Le terminal choisi (réglage de HyprFiles, puis du bureau), sinon
-    /// `xdg-terminal-exec`.
-    fn terminal_command(&self) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
-        let terminal = if !self.settings.terminal.is_empty() {
-            self.settings.terminal.as_slice()
-        } else {
+    /// La commande du terminal (MLG-593) : celle choisie dans le plugin,
+    /// sinon celle du bureau, sinon HyprTerm, sinon `xdg-terminal-exec`.
+    pub fn terminal_line(&self) -> Vec<String> {
+        crate::terminal::resolve(
+            &self.settings.terminal,
             self.desktop
                 .preferences
                 .as_ref()
-                .map_or(&[] as &[String], |d| d.terminal.as_slice())
-        };
-        terminal.split_first().map_or_else(
-            || ("xdg-terminal-exec".into(), Vec::new()),
-            |(program, args)| (program.into(), args.iter().map(Into::into).collect()),
+                .map_or(&[] as &[String], |d| d.terminal.as_slice()),
+            self.hyprterm,
         )
     }
 
     pub fn title(&self, id: window::Id) -> String {
+        if let Some(view) = self.archives.get(&id) {
+            return format!(
+                "{} · {}",
+                view.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                self.settings.name
+            );
+        }
         if self.looks.contains_key(&id) {
             self.lang.get("Quick Look").to_owned()
+        } else if let Some(chooser) = self.browsers.get(&id).and_then(|b| b.chooser.as_ref()) {
+            chooser.ask.window_title(self.lang.french())
         } else if let Some(browser) = self.browsers.get(&id) {
             format!(
                 "{} · {}",
@@ -515,6 +583,23 @@ impl App {
                 }
             }
         }
+        // Une animation montrée (GIF, APNG, WebP) : redessiner au rythme de
+        // sa plus courte image, rien sinon (MLG-603).
+        let tick = self
+            .browsers
+            .values()
+            .flat_map(|browser| browser.panes.iter().map(|pane| pane.tab()))
+            .filter_map(|tab| match &tab.preview {
+                Some((_, Ok(Preview::Animation { frames, .. }))) => Some(frames.tick()),
+                _ => None,
+            })
+            .min();
+        if let Some(tick) = tick {
+            values.push(
+                iced::time::every(tick.max(std::time::Duration::from_millis(20)))
+                    .map(|_| Message::Noop),
+            );
+        }
         Subscription::batch(values)
     }
 
@@ -553,10 +638,72 @@ impl App {
             db: self.roots.data.join("tags.sqlite"),
             tags: self.settings.tags.clone(),
         });
-        Task::perform(
+        // Place libre du volume, relue à chaque lecture du dossier racine
+        // de l'onglet (MLG-585) ; un montage réseau muet n'attend pas.
+        let free = match (&place, index) {
+            (Place::Local(path), 0) => {
+                let path = path.clone();
+                Task::perform(
+                    {
+                        let path = path.clone();
+                        async move {
+                            let work = tokio::task::spawn_blocking(move || {
+                                crate::status::free_space(&path)
+                            });
+                            tokio::time::timeout(std::time::Duration::from_secs(2), work)
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten()
+                        }
+                    },
+                    move |space| Message::FreeSpace {
+                        window: id,
+                        tab,
+                        path: path.clone(),
+                        space,
+                    },
+                )
+            }
+            _ => Task::none(),
+        };
+        let listing = Task::perform(
             async move {
                 let _permit = pool.acquire().await.map_err(|e| e.to_string())?;
+                // Un bout de chemin (MLG-601) : l'index d'abord (il cherche
+                // aussi dans les chemins), le parcours du disque s'il ne
+                // donne rien ; un bout ancré (`/`, `~/`, `./`) se suit
+                // directement.
+                let fragment = match &place {
+                    Place::Search { query, .. } => crate::fs::path_fragment(query),
+                    _ => None,
+                };
                 let indexed = if let Place::Search {
+                    root,
+                    backend: SearchBackend::Indexed,
+                    ..
+                } = &place
+                    && let Some(fragment) = &fragment
+                {
+                    if index_enabled && !crate::fs::anchored(fragment) {
+                        let asked = fragment.trim_end_matches('/');
+                        match tokio::fs::canonicalize(root).await {
+                            Ok(root) => plugins::query_index(asked, index_socket.as_deref(), &root)
+                                .await
+                                .ok()
+                                .map(|mut answer| {
+                                    answer
+                                        .paths
+                                        .retain(|p| crate::fs::matches_fragment(p, fragment));
+                                    answer
+                                })
+                                .filter(|answer| !answer.paths.is_empty()),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Place::Search {
                     root,
                     query,
                     backend: SearchBackend::Indexed,
@@ -592,7 +739,8 @@ impl App {
                 generation,
                 result,
             },
-        )
+        );
+        Task::batch([listing, free])
     }
 
     fn update_preview(
@@ -601,6 +749,7 @@ impl App {
         browser: &mut Browser,
         force: bool,
     ) -> Task<Message> {
+        Self::chooser_follow(browser);
         let enabled = force
             || self.settings.inspector
             || browser.quicklook.is_some()
@@ -618,6 +767,9 @@ impl App {
             return Task::none();
         };
         let occupancy = self.update_occupancy(id, tab, &entry, false);
+        if tab.checksums.as_ref().is_some_and(|c| c.path != entry.path) {
+            tab.clear_checksums();
+        }
         if tab
             .preview
             .as_ref()
@@ -744,6 +896,61 @@ impl App {
                 }
             },
             move |result| Message::Occupied {
+                window: id,
+                tab: tab_id,
+                generation,
+                path: path.clone(),
+                result,
+            },
+        )
+    }
+
+    /// Lance le calcul des sommes de contrôle du fichier choisi (MLG-582) ;
+    /// rien s'il tourne déjà ou s'il est fait. La somme collée est gardée.
+    fn compute_checksums(&mut self, id: window::Id, browser: &mut Browser) -> Task<Message> {
+        if !self.settings.plugins.checksum {
+            return Task::none();
+        }
+        let tab = browser.tab_mut();
+        let Some(entry) = tab.slot().current().filter(|e| !e.is_dir()).cloned() else {
+            return Task::none();
+        };
+        let state = tab
+            .checksums
+            .take()
+            .filter(|c| c.path == entry.path)
+            .unwrap_or_else(|| crate::browser::Checksums {
+                path: entry.path.clone(),
+                ..Default::default()
+            });
+        if state.busy || state.result.as_ref().is_some_and(Result::is_ok) {
+            tab.checksums = Some(state);
+            return Task::none();
+        }
+        if let Some(cancel) = tab.checksum_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let generation = self.id();
+        tab.checksum_generation = generation;
+        tab.checksums = Some(crate::browser::Checksums {
+            busy: true,
+            result: None,
+            ..state
+        });
+        let cancel = Cancel::default();
+        tab.checksum_cancel = Some(cancel.clone());
+        let path = entry.path.clone();
+        let tab_id = tab.id;
+        Task::perform(
+            {
+                let path = path.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || crate::checksum::compute(&path, &cancel))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                }
+            },
+            move |result| Message::Checksummed {
                 window: id,
                 tab: tab_id,
                 generation,
@@ -916,6 +1123,9 @@ impl App {
                 if self.looks.contains_key(&id) {
                     return self.look_action(id, action);
                 }
+                if self.archives.contains_key(&id) {
+                    return self.archive_action(id, action);
+                }
                 return self.with_browser(id, |app, browser| app.action(id, browser, action));
             }
             Message::Loaded {
@@ -927,6 +1137,7 @@ impl App {
             } => {
                 return self.with_browser(id, |app, browser| {
                     let active = browser.is_active(tab_id);
+                    let keeper = browser.chooser.as_ref().map(|c| c.keeper());
                     let Some(tab) = browser.find(tab_id) else {
                         return Task::none();
                     };
@@ -944,6 +1155,10 @@ impl App {
                     match result {
                         Ok(listing) => {
                             slot.entries = listing.entries;
+                            // Fenêtre de choix : filtre de la demande (MLG-597).
+                            if let Some(keeper) = &keeper {
+                                slot.entries.retain(|entry| keeper.keeps(entry));
+                            }
                             icons = app.want_entry_icons(&slot.entries);
                             slot.partial = listing.partial;
                             if !slot.selected.is_empty() {
@@ -1016,12 +1231,25 @@ impl App {
                 path,
                 result,
             } => {
-                if let Some(tab) = self.browsers.get_mut(&id).and_then(|b| b.find(tab_id))
-                    && tab.preview_generation == generation
-                    && tab.preview_cancel.is_some()
-                {
-                    tab.preview_cancel = None;
-                    tab.preview = Some((path, result));
+                let mut autoplay = false;
+                if let Some(browser) = self.browsers.get_mut(&id) {
+                    let looking = browser.quicklook.is_some();
+                    if let Some(tab) = browser.find(tab_id)
+                        && tab.preview_generation == generation
+                        && tab.preview_cancel.is_some()
+                    {
+                        tab.preview_cancel = None;
+                        // Dans le Coup d'œil, un son ou une vidéo part de
+                        // lui-même, comme sur macOS (MLG-603).
+                        autoplay = looking && matches!(result, Ok(Preview::Media { .. }));
+                        tab.preview = Some((path, result));
+                    }
+                }
+                if autoplay {
+                    return self.with_browser(id, |app, browser| {
+                        app.play(id, browser);
+                        Task::none()
+                    });
                 }
             }
             Message::Occupied {
@@ -1039,6 +1267,37 @@ impl App {
                     tab.occupancy_cancel = None;
                     state.busy = false;
                     if result != Err(crate::occupancy::Failure::Cancelled) {
+                        state.result = Some(result);
+                    }
+                }
+            }
+            Message::FreeSpace {
+                window: id,
+                tab: tab_id,
+                path,
+                space,
+            } => {
+                if let Some(tab) = self.browsers.get_mut(&id).and_then(|b| b.find(tab_id)) {
+                    tab.free_space = space
+                        .filter(|_| matches!(tab.place(), Place::Local(p) if *p == path))
+                        .map(|(free, total)| (path, free, total));
+                }
+            }
+            Message::Checksummed {
+                window: id,
+                tab: tab_id,
+                generation,
+                path,
+                result,
+            } => {
+                if let Some(tab) = self.browsers.get_mut(&id).and_then(|b| b.find(tab_id))
+                    && tab.checksum_generation == generation
+                    && let Some(state) = tab.checksums.as_mut()
+                    && state.path == path
+                {
+                    tab.checksum_cancel = None;
+                    state.busy = false;
+                    if result.as_ref().err().map(String::as_str) != Some("Cancelled") {
                         state.result = Some(result);
                     }
                 }
@@ -1207,14 +1466,24 @@ impl App {
             }
             Message::Close(id) => return self.close(id),
             Message::Closed(id) => {
-                self.browsers.remove(&id);
+                // Fenêtre de choix fermée sans réponse : abandon (MLG-597).
+                if let Some(mut chooser) = self.browsers.remove(&id).and_then(|b| b.chooser) {
+                    chooser.send(&hyprdesk_files::chooser::Reply::Cancelled);
+                    #[cfg(target_os = "linux")]
+                    hyprdesk_dnd::dialog::detach(id);
+                }
+                self.archives.remove(&id);
                 hyprdesk_dnd::unregister(id);
                 if let Some(look) = self.looks.remove(&id)
                     && let Some(browser) = self.browsers.get_mut(&look.browser)
                 {
                     browser.quicklook = None;
+                    // Le Coup d'œil fermé, sa lecture s'arrête avec lui.
+                    for tab in browser.panes.iter_mut().flat_map(|pane| &mut pane.tabs) {
+                        tab.player = None;
+                    }
                 }
-                if self.browsers.is_empty() && self.looks.is_empty() {
+                if self.browsers.is_empty() && self.looks.is_empty() && self.archives.is_empty() {
                     return iced::exit();
                 }
             }
@@ -1269,6 +1538,9 @@ impl App {
                     .flat_map(|slot| slot.entries.iter().cloned())
                     .collect();
                 return self.want_entry_icons(&entries);
+            }
+            Message::ArchiveListed(id, generation, result) => {
+                return self.archive_listed(id, generation, result);
             }
             Message::Opened(id, result, target) => {
                 return self.with_browser(id, |app, browser| match result {
@@ -1472,14 +1744,49 @@ impl App {
             }
             Message::JobDone(id, mut outcome) => {
                 let mut error = outcome.errors.first().cloned();
-                if !outcome.undo.is_empty() {
-                    self.undo.push(std::mem::take(&mut outcome.undo));
-                    if self.undo.len() > 32 {
-                        self.undo.remove(0);
+                let steps = std::mem::take(&mut outcome.undo);
+                match outcome.history {
+                    // Annulé : rétablir le refera.
+                    Some(false) => self.redo.extend((!steps.is_empty()).then_some(steps)),
+                    // Rétabli : annulable de nouveau.
+                    Some(true) => self.undo.extend((!steps.is_empty()).then_some(steps)),
+                    // Une nouvelle opération : ce qui était défait ne se
+                    // refait plus.
+                    None if !steps.is_empty() => {
+                        self.undo.push(steps);
+                        self.redo.clear();
+                    }
+                    None => {}
+                }
+                for stack in [&mut self.undo, &mut self.redo] {
+                    if stack.len() > 32 {
+                        stack.remove(0);
                     }
                 }
                 let mut retry = None;
                 let mut focus = Task::none();
+                // Archives chiffrées (MLG-586) : leur mot de passe est
+                // demandé dans la fenêtre active, l'extraction reprend ensuite.
+                let locked = std::mem::take(&mut outcome.locked);
+                if !locked.is_empty()
+                    && let Some(window) = self.target_window()
+                    && let Some(browser) = self.browsers.get_mut(&window)
+                {
+                    browser.dialog = Some(Dialog::Unlock {
+                        archives: locked,
+                        password: Default::default(),
+                        wrong: outcome.wrong_password,
+                    });
+                    focus = focus_input(input_id(window, "unlock"));
+                }
+                if let Some(operation) = self
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == id)
+                    .map(|job| job.operation.clone())
+                {
+                    self.archive_job_done(&operation, &outcome);
+                }
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                     retry = crate::admin::Retry::after(&job.operation, &outcome);
                     job.outcome = Some(outcome);
@@ -1782,6 +2089,8 @@ impl App {
                     }
                 }
             }
+            Message::ChooserGone(id) => return self.chooser_gone(id),
+            Message::ChooserWindow(id, handles) => return self.chooser_window(id, handles),
             Message::Feedback(_, Ok(())) | Message::Noop => {}
         }
         Task::none()
@@ -1870,6 +2179,7 @@ impl App {
                 return self.resolve_request(vec![path], false, true, Inspection::Preview);
             }
             Request::Drop { .. } => return Task::none(),
+            Request::Choose { ask, reply } => return self.open_chooser(*ask, reply),
         };
         if let Some(id) = self.request_window() {
             return self.with_browser(id, |app, browser| {
@@ -1928,19 +2238,26 @@ impl App {
         let Some(titles) = crate::hyprland::titles_here() else {
             return self.target_window();
         };
-        let mut recent: Vec<window::Id> = self.browsers.keys().copied().collect();
+        let mut recent: Vec<window::Id> = self
+            .browsers
+            .iter()
+            .filter(|(_, b)| b.chooser.is_none())
+            .map(|(id, _)| *id)
+            .collect();
         recent.sort_unstable_by(|a, b| b.cmp(a));
         self.focused
             .into_iter()
             .chain(recent)
-            .filter(|id| self.browsers.contains_key(id))
+            .filter(|id| self.browsers.get(id).is_some_and(|b| b.chooser.is_none()))
             .find(|&id| titles.contains(&self.title(id)))
     }
 
     fn target_window(&self) -> Option<window::Id> {
+        // Une fenêtre de choix (MLG-597) ne reçoit pas les demandes d'ailleurs.
+        let ordinary = |id: &window::Id| self.browsers.get(id).is_some_and(|b| b.chooser.is_none());
         self.focused
-            .filter(|id| self.browsers.contains_key(id))
-            .or_else(|| self.browsers.keys().copied().max())
+            .filter(ordinary)
+            .or_else(|| self.browsers.keys().copied().filter(ordinary).max())
     }
 
     /// « Coller » a de quoi coller : des fichiers dans le presse-papiers
@@ -1963,7 +2280,7 @@ impl App {
     }
 
     fn close(&mut self, id: window::Id) -> Task<Message> {
-        if self.looks.contains_key(&id) {
+        if self.looks.contains_key(&id) || self.archives.contains_key(&id) {
             return window::close(id);
         }
         let Some(browser) = self.browsers.get(&id) else {
@@ -2004,10 +2321,21 @@ impl App {
         if !self.settings.restore_session {
             return Task::none();
         }
+        // Les fenêtres de choix (MLG-597) ne sont pas de la session ; sans
+        // autre fenêtre, la session d'avant reste telle quelle.
+        let ordinary = self
+            .browsers
+            .values()
+            .filter(|b| b.chooser.is_none())
+            .count();
+        if ordinary == 0 {
+            return Task::none();
+        }
         let mut values: Vec<_> = self
             .browsers
             .iter()
-            .filter(|(id, _)| Some(**id) != skip || self.browsers.len() == 1)
+            .filter(|(_, browser)| browser.chooser.is_none())
+            .filter(|(id, _)| Some(**id) != skip || ordinary == 1)
             .map(|(id, browser)| (*id, browser.saved(&self.roots.home)))
             .collect();
         values.sort_by_key(|(id, _)| *id);
@@ -2166,6 +2494,10 @@ impl App {
         if entry.trash.is_some() {
             return self.quicklook(id, browser);
         }
+        // Fenêtre de choix (MLG-597) : ouvrir un fichier le choisit.
+        if browser.chooser.is_some() && target == OpenTarget::Current && !entry.is_dir() {
+            return self.chooser_open_file(id, browser, entry);
+        }
         if entry.is_dir() {
             let place = Place::Local(entry.path);
             match target {
@@ -2178,6 +2510,23 @@ impl App {
             }
         } else if entry.kind == Kind::Special {
             self.quicklook(id, browser)
+        } else if self.settings.quick_look_media
+            && target == OpenTarget::Current
+            && is_picture_or_video(&entry)
+        {
+            // Réglage « double clic sur une image ou une vidéo : Coup
+            // d'œil » (MLG-595) ; ouvert, il suit déjà l'élément choisi.
+            if browser.quicklook.is_some() {
+                Task::none()
+            } else {
+                self.quicklook(id, browser)
+            }
+        } else if self.settings.plugins.archive && crate::archive::is_archive(&entry.path) {
+            // Plugin Compression : une archive ouverte montre son contenu,
+            // où l'on choisit quoi extraire et où (MLG-592) ; « Extraire
+            // ici » reste au menu, les applications d'archives dans « Ouvrir
+            // avec ».
+            self.open_archive(id, entry.path)
         } else {
             // L'application par défaut d'après le type que donne le nom
             // (shared-mime-info), comme « Ouvrir avec » : `xdg-open` hors
@@ -2186,7 +2535,13 @@ impl App {
             // Catalogue pas encore lu ou type sans application : `xdg-open`.
             let apps = self.apps.clone();
             match default_app(&apps, &entry.path) {
-                Some(app) => self.launch_app(id, app, &[entry.path]),
+                Some(app) => {
+                    remember_recent(
+                        vec![entry.path.clone()],
+                        (app.name.clone(), app.exec.clone()),
+                    );
+                    self.launch_app(id, app, &[entry.path])
+                }
                 None => external(
                     id,
                     "xdg-open".into(),
@@ -2367,6 +2722,9 @@ impl App {
             Action::Pref(action) => self.prefs_action(id, browser, action),
             Action::File(action) => self.files_action(id, browser, action),
             Action::Peek(action) => self.peek_action(id, browser, action),
+            // Gestes de la fenêtre d'archive, jamais d'un navigateur.
+            Action::Archive(_) => Task::none(),
+            Action::Chooser(action) => self.chooser_action(id, browser, action),
         }
     }
 
@@ -2481,11 +2839,24 @@ impl App {
             let Some(destination) = local_destination(browser) else {
                 return self.unavailable_destination(browser);
             };
+            if let Some(problem) = browser.secret.problem() {
+                browser.status = Some(self.lang.get(problem).into());
+                return Task::none();
+            }
+            let password = browser.secret.password();
+            if password.is_some()
+                && !crate::archive::format_of(&value).is_some_and(crate::archive::encryptable)
+            {
+                browser.status = Some(self.lang.get("Only .zip and .7z can be encrypted").into());
+                return Task::none();
+            }
             let sources = selected_paths(browser);
             browser.dialog = None;
+            browser.secret = Default::default();
             return self.enqueue(Operation::Compress {
                 sources,
                 archive: destination.join(value),
+                password,
             });
         }
         let operation = match command {
@@ -2623,6 +2994,11 @@ impl App {
                         window::Mode::Windowed
                     },
                 );
+            }
+            Action::Peek(PeekAction::OpenArchive(path)) => {
+                // L'archive prend la place du Coup d'œil.
+                let browser = look.browser;
+                return Task::batch([window::close(id), self.open_archive(browser, path)]);
             }
             Action::Peek(PeekAction::RefreshOccupancy) => {
                 let browser = look.browser;
@@ -2811,6 +3187,7 @@ impl App {
             Command::Cut => Action::File(FileAction::Copy(true)),
             Command::Paste => Action::File(FileAction::Paste),
             Command::Undo => Action::File(FileAction::Undo),
+            Command::Redo => Action::File(FileAction::Redo),
             Command::Duplicate => Action::File(FileAction::Duplicate),
             Command::Reload => Action::Nav(NavAction::Reload),
             Command::QuickLook => Action::Peek(PeekAction::QuickLook),
@@ -2832,6 +3209,14 @@ impl App {
         modifiers: Modifiers,
         captured: bool,
     ) -> Task<Message> {
+        if self.archives.contains_key(&id) {
+            // Échap ferme, sauf pris par un champ.
+            return if key == Key::Named(Named::Escape) && !captured {
+                window::close(id)
+            } else {
+                Task::none()
+            };
+        }
         if self.looks.contains_key(&id) {
             return match key {
                 Key::Named(Named::Escape | Named::Space) => {
@@ -2850,6 +3235,17 @@ impl App {
             };
         }
         self.with_browser(id, |app, browser| {
+            // Fenêtre de choix : Échap annule quand rien d'autre n'est ouvert.
+            if key == Key::Named(Named::Escape)
+                && browser.chooser.is_some()
+                && browser.dialog.is_none()
+                && browser.path_input.is_none()
+                && !browser.show_search
+                && browser.arrange.is_none()
+                && !captured
+            {
+                return app.action(id, browser, Action::Chooser(ChooserAction::Cancel));
+            }
             if key == Key::Named(Named::Escape) {
                 return app.action(id, browser, Action::Panel(PanelAction::Dismiss));
             }
@@ -3166,6 +3562,7 @@ pub fn location_label(place: &Place, home: &Path, lang: Lang) -> String {
         Place::Local(path) if path == home => lang.get("Home").into(),
         Place::Local(path) => display_name(path),
         Place::Trash => lang.get("Trash").into(),
+        Place::Recent => lang.get("Recent").into(),
         Place::Search { query, .. } => query.clone(),
     }
 }
@@ -3290,7 +3687,13 @@ fn external(
     )
 }
 
-pub fn palette_actions(lang: Lang, query: &str) -> Vec<(&'static str, Action)> {
+/// Les commandes de la palette qui répondent à `query` ; celles d'un plugin
+/// coupé n'y sont pas (MLG-587).
+pub fn palette_actions(
+    lang: Lang,
+    plugins: &crate::plugins::Plugins,
+    query: &str,
+) -> Vec<(&'static str, Action)> {
     let query = query.trim().to_lowercase();
     let actions = [
         ("Open in terminal", Action::File(FileAction::Terminal)),
@@ -3328,6 +3731,17 @@ pub fn palette_actions(lang: Lang, query: &str) -> Vec<(&'static str, Action)> {
     ];
     let mut scored: Vec<_> = actions
         .into_iter()
+        .filter(|(_, action)| {
+            plugins.terminal || !matches!(action, Action::File(FileAction::Terminal))
+        })
+        .filter(|(_, action)| {
+            plugins.archive
+                || !matches!(
+                    action,
+                    Action::Panel(PanelAction::Form(TextCommand::Compress))
+                        | Action::File(FileAction::Extract)
+                )
+        })
         .filter_map(|(label, action)| {
             let translated = lang.get(label);
             let text = translated.to_lowercase();
@@ -3347,4 +3761,47 @@ pub fn palette_actions(lang: Lang, query: &str) -> Vec<(&'static str, Action)> {
         .into_iter()
         .map(|(_, label, action)| (label, action))
         .collect()
+}
+
+/// Une image, ou une vidéo (pas un son) : ce que le Coup d'œil montre à la
+/// place de l'application par défaut (MLG-595).
+pub(crate) fn is_picture_or_video(entry: &Entry) -> bool {
+    match entry.kind {
+        Kind::Image => true,
+        Kind::Media => entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ogv"
+                )
+            }),
+        _ => false,
+    }
+}
+
+/// Inscrit des fichiers ouverts ou choisis dans la liste partagée des
+/// fichiers récents (GTK, Qt/KDE), hors du fil de l'interface, sauf si
+/// l'utilisateur a coupé l'historique (MLG-600).
+pub(crate) fn remember_recent(paths: Vec<PathBuf>, (name, exec): (String, String)) {
+    if paths.is_empty() || cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Some(data) = crate::fs::data_home() else {
+            return;
+        };
+        if !hyprdesk_files::recent::remembered() {
+            return;
+        }
+        for path in paths.iter().filter(|p| p.is_file()) {
+            let mime = crate::apps::mime_of(path, false);
+            if let Err(error) = hyprdesk_files::recent::record(&data, path, &mime, (&name, &exec)) {
+                eprintln!("hyprfiles: recent files: {error}");
+                return;
+            }
+        }
+    });
 }

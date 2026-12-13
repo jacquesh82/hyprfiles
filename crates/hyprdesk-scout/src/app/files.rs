@@ -249,7 +249,60 @@ impl App {
                 }
                 return focus_input(input_id(id, "form"));
             }
+            // Chiffrer : .zip ou .7z seulement ; un autre format passe à .zip.
+            FileAction::ArchiveEncrypt(encrypt) => {
+                browser.secret.encrypt = encrypt;
+                browser.status = None;
+                if encrypt
+                    && let Some(Dialog::Text {
+                        command: TextCommand::Compress,
+                        value,
+                    }) = &mut browser.dialog
+                    && !crate::archive::format_of(value).is_some_and(crate::archive::encryptable)
+                {
+                    *value = crate::archive::with_format(value, ".zip");
+                }
+                if encrypt {
+                    return focus_input(input_id(id, "archive-password"));
+                }
+            }
+            FileAction::ArchivePassword(password) => {
+                browser.secret.password = password;
+                browser.status = None;
+            }
+            FileAction::ArchiveConfirm(password) => {
+                browser.secret.confirm = password;
+                browser.status = None;
+            }
+            FileAction::UnlockPassword(value) => {
+                if let Some(Dialog::Unlock { password, .. }) = &mut browser.dialog {
+                    *password = value;
+                }
+            }
+            FileAction::SubmitUnlock => {
+                let Some(Dialog::Unlock {
+                    archives, password, ..
+                }) = browser.dialog.take()
+                else {
+                    return Task::none();
+                };
+                if password.get().is_empty() {
+                    browser.dialog = Some(Dialog::Unlock {
+                        archives,
+                        password,
+                        wrong: false,
+                    });
+                    return Task::none();
+                }
+                return self.enqueue(Operation::Extract {
+                    archives,
+                    password: Some(password),
+                });
+            }
             FileAction::Extract => {
+                if !self.settings.plugins.archive {
+                    return Task::none();
+                }
                 browser.dialog = None;
                 let archives: Vec<PathBuf> = selected_paths(browser)
                     .into_iter()
@@ -258,7 +311,10 @@ impl App {
                 if local_destination(browser).is_none() {
                     return self.unavailable_destination(browser);
                 }
-                return self.enqueue(Operation::Extract(archives));
+                return self.enqueue(Operation::Extract {
+                    archives,
+                    password: None,
+                });
             }
             FileAction::Terminal => {
                 browser.dialog = None;
@@ -269,7 +325,11 @@ impl App {
                     .filter(|entry| entry.is_dir() && entry.trash.is_none())
                     .map(|entry| entry.path.clone())
                     .unwrap_or_else(|| browser.primary_path(&self.roots.home));
-                let (program, args) = self.terminal_command();
+                if !self.settings.plugins.terminal {
+                    return Task::none();
+                }
+                let (program, args) =
+                    crate::terminal::command(&self.terminal_line(), Some(&directory), &[]);
                 return external(id, program, args, Some(directory));
             }
             FileAction::Trash => {
@@ -344,9 +404,17 @@ impl App {
             }
             FileAction::Undo => {
                 browser.dialog = None;
-                if let Some(items) = self.undo.pop() {
-                    return self.enqueue(Operation::Undo(items));
+                if let Some(steps) = self.undo.pop() {
+                    return self.enqueue(Operation::History { steps, redo: false });
                 }
+                browser.status = Some(self.lang.get("Nothing to undo").into());
+            }
+            FileAction::Redo => {
+                browser.dialog = None;
+                if let Some(steps) = self.redo.pop() {
+                    return self.enqueue(Operation::History { steps, redo: true });
+                }
+                browser.status = Some(self.lang.get("Nothing to redo").into());
             }
             FileAction::CancelJob => {
                 for job in self.jobs.iter().filter(|job| {

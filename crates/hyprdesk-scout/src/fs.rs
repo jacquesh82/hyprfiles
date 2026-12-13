@@ -33,6 +33,12 @@ pub fn classify(path: &Path, metadata: &fs::Metadata) -> Kind {
     if !metadata.is_file() && !link {
         return Kind::Special;
     }
+    kind_of_name(path)
+}
+
+/// Le genre d'un fichier d'après son extension (membres d'une archive
+/// compris, MLG-592).
+pub fn kind_of_name(path: &Path) -> Kind {
     let extension = path
         .extension()
         .and_then(OsStr::to_str)
@@ -106,11 +112,283 @@ pub fn list(
             Listing { entries, partial }
         }
         Place::Trash => list_trash()?,
-        Place::Search { root, query, .. } => search(root, query, hidden, cancel, tags)?,
+        Place::Recent => list_recent(cancel)?,
+        Place::Search { root, query, .. } => match path_fragment(query) {
+            Some(fragment) => {
+                let found = find_path(root, &fragment, hidden, cancel)?;
+                // Rien sous le dossier ouvert : tout le dossier personnel,
+                // même cherché depuis « / » (que le parcours n'a pas vu s'il
+                // est sur un autre volume).
+                let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                match std::env::var_os("HOME").map(PathBuf::from) {
+                    Some(home)
+                        if found.entries.is_empty()
+                            && !fragment.starts_with("~/")
+                            && !fragment.starts_with("./")
+                            && canonical(&home) != canonical(root) =>
+                    {
+                        find_path(&home, &fragment, hidden, cancel)?
+                    }
+                    _ => found,
+                }
+            }
+            None => search(root, query, hidden, cancel, tags)?,
+        },
     };
     cancelled(cancel).map_err(|e| e.to_string())?;
-    sort(&mut listing.entries, order, descending);
+    // Les récents gardent leur ordre (du plus récent au plus ancien), un
+    // bout de chemin le sien (du moins profond au plus profond).
+    let ordered = match place {
+        Place::Recent => true,
+        Place::Search { query, .. } => path_fragment(query).is_some(),
+        _ => false,
+    };
+    if !ordered {
+        sort(&mut listing.entries, order, descending);
+    }
     Ok(listing)
+}
+
+/// Dossier de données de l'utilisateur (`$XDG_DATA_HOME`, sinon
+/// `~/.local/share`), où sont les listes de fichiers récents.
+pub fn data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+}
+
+/// Les fichiers récents qui existent encore (MLG-600).
+fn list_recent(cancel: &AtomicBool) -> Result<Listing, String> {
+    let Some(data) = data_home() else {
+        return Ok(Listing {
+            entries: Vec::new(),
+            partial: false,
+        });
+    };
+    let mut entries = Vec::new();
+    for path in hyprdesk_files::recent::list(&data, 200) {
+        cancelled(cancel).map_err(|e| e.to_string())?;
+        if let Ok(value) = entry(path) {
+            entries.push(value);
+        }
+    }
+    Ok(Listing {
+        entries,
+        partial: false,
+    })
+}
+
+/// Un bout de chemin tapé dans la recherche (`prod/lora/madison/modeles/`) :
+/// une requête avec une barre oblique, sans critère (`clé:valeur`) ni
+/// opérateur ; les guillemets qui l'entourent sont ôtés.
+pub fn path_fragment(query: &str) -> Option<String> {
+    let q = query.trim();
+    let q = q
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+        .unwrap_or(q);
+    let operator = q
+        .split_whitespace()
+        .any(|word| matches!(word, "AND" | "OR" | "NOT"));
+    (q.contains('/') && !q.contains(':') && !q.contains('"') && !operator).then(|| q.to_owned())
+}
+
+/// Un bout de chemin ancré : depuis `/`, `~/` ou le dossier de la recherche
+/// (`./`).
+pub fn anchored(fragment: &str) -> bool {
+    fragment.starts_with('/') || fragment.starts_with("~/") || fragment.starts_with("./")
+}
+
+/// `path` répond au bout de chemin `fragment` (non ancré), casse ignorée :
+/// fini par `/`, le dossier qui finit ainsi ; sinon un élément dont le nom
+/// contient le dernier morceau, dans un dossier qui finit par le reste.
+pub fn matches_fragment(path: &Path, fragment: &str) -> bool {
+    let path = path.to_string_lossy().to_lowercase();
+    let fragment = fragment.to_lowercase();
+    if let Some(dir) = fragment.strip_suffix('/') {
+        let dir = dir.trim_end_matches('/');
+        return path.ends_with(&format!("/{dir}"));
+    }
+    let (head, last) = fragment.rsplit_once('/').unwrap_or(("", &fragment));
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    name.contains(last) && (head.is_empty() || parent.ends_with(&format!("/{head}")))
+}
+
+/// `dir/name`, et sinon l'enfant de `dir` de même nom à la casse près.
+fn child_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    if fs::symlink_metadata(&exact).is_ok() {
+        return Some(exact);
+    }
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|child| child.file_name().to_string_lossy().to_lowercase() == name.to_lowercase())
+        .map(|child| child.path())
+}
+
+/// Les éléments qui répondent au bout de chemin `fragment` sous `root`
+/// (MLG-601) : chaque dossier dont un enfant porte le premier nom du bout
+/// est essayé, le reste du chemin suivi directement. Un bout fini par `/`
+/// désigne le dossier ; sinon le dernier nom est le début (ou un morceau)
+/// des noms cherchés. Parcours en largeur des seuls dossiers : les
+/// réponses les moins profondes d'abord. Un bout absolu (`/`, `~/`) est
+/// suivi depuis la racine du système ou le dossier personnel.
+pub fn find_path(
+    root: &Path,
+    fragment: &str,
+    hidden: bool,
+    cancel: &AtomicBool,
+) -> Result<Listing, String> {
+    let directory = fragment.ends_with('/');
+    let mut names: Vec<&str> = fragment
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let last = if directory { None } else { names.pop() };
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Le chemin `head` suivi depuis `base`, puis le dernier nom.
+    let mut follow = |entries: &mut Vec<Entry>, base: PathBuf, head: &[&str]| {
+        let mut path = base;
+        for name in head {
+            match child_ci(&path, name) {
+                Some(next) => path = next,
+                None => return,
+            }
+        }
+        match last {
+            None => {
+                if path.is_dir()
+                    && seen.insert(path.clone())
+                    && let Ok(item) = entry(path)
+                {
+                    entries.push(item);
+                }
+            }
+            Some(last) => {
+                let wanted = last.to_lowercase();
+                let Ok(children) = fs::read_dir(&path) else {
+                    return;
+                };
+                let mut found: Vec<PathBuf> = children
+                    .flatten()
+                    .filter(|child| {
+                        let name = child.file_name().to_string_lossy().to_lowercase();
+                        name.contains(&wanted) && (hidden || !name.starts_with('.'))
+                    })
+                    .map(|child| child.path())
+                    .collect();
+                // Les noms qui commencent par le morceau tapé d'abord.
+                found.sort_by_key(|p| {
+                    !p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&wanted))
+                });
+                for path in found {
+                    if seen.insert(path.clone())
+                        && let Ok(item) = entry(path)
+                    {
+                        entries.push(item);
+                    }
+                }
+            }
+        }
+    };
+    // Ancré : depuis la racine du système, le dossier personnel ou celui
+    // de la recherche.
+    let anchor = if fragment.starts_with('/') {
+        Some(PathBuf::from("/"))
+    } else if fragment.starts_with("~/") {
+        Some(std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME")?)
+    } else if fragment.starts_with("./") {
+        Some(root.to_path_buf())
+    } else {
+        None
+    };
+    if let Some(base) = anchor {
+        let from_root = fragment.starts_with('/');
+        names.retain(|name| *name != "~");
+        follow(&mut entries, base, &names);
+        // « /Stripcast.web/ » : le « / » du début délimite souvent un nom
+        // plutôt qu'il ne désigne la racine ; sans rien à la racine, le
+        // bout est cherché partout.
+        if !entries.is_empty() || !from_root {
+            return Ok(Listing {
+                entries,
+                partial: false,
+            });
+        }
+    }
+    let Some(first) = names.first() else {
+        return Ok(Listing {
+            entries,
+            partial: false,
+        });
+    };
+    let first = first.to_lowercase();
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let device = fs::metadata(&root).map_err(|e| e.to_string())?.dev();
+    // Dossiers de dépendances et de construction, immenses et presque
+    // jamais visés : sautés, sauf si le bout de chemin les nomme.
+    let skipped = |name: &str| {
+        matches!(
+            name,
+            "node_modules" | "target" | "__pycache__" | "site-packages" | "venv"
+        ) && !names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    };
+    // Le parcours reste sur le volume de départ (ni disques externes, ni
+    // réseau, ni instantanés), sauf vers /home et le dossier personnel,
+    // souvent des sous-volumes à part (btrfs) : depuis « / », ils comptent.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let crossable = |path: &Path| path == Path::new("/home") || home.as_deref() == Some(path);
+    let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
+    let mut visited = 0usize;
+    let mut partial = false;
+    // Profondeur des premières réponses : deux niveaux de plus sont vus,
+    // puis le parcours s'arrête (les moins profondes suffisent).
+    let mut found_at: Option<usize> = None;
+    while let Some((dir, depth)) = queue.pop_front() {
+        cancelled(cancel).map_err(|e| e.to_string())?;
+        visited += 1;
+        if visited > 2_000_000 || entries.len() >= 2_000 {
+            partial = true;
+            break;
+        }
+        if found_at.is_some_and(|at| depth > at + 2) {
+            break;
+        }
+        let Ok(children) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut matched = false;
+        for child in children.flatten() {
+            let name = child.file_name();
+            if sensitive(&name) || (!hidden && is_hidden(&name)) {
+                continue;
+            }
+            let lower = name.to_string_lossy().to_lowercase();
+            if !matched && lower == first {
+                matched = true;
+            }
+            if child.file_type().is_ok_and(|t| t.is_dir())
+                && !skipped(&lower)
+                && child
+                    .metadata()
+                    .is_ok_and(|m| m.dev() == device || crossable(&child.path()))
+            {
+                queue.push_back((child.path(), depth + 1));
+            }
+        }
+        if matched {
+            let before = entries.len();
+            follow(&mut entries, dir, &names);
+            if entries.len() > before && found_at.is_none() {
+                found_at = Some(depth);
+            }
+        }
+    }
+    Ok(Listing { entries, partial })
 }
 
 pub fn filter_index(
@@ -588,6 +866,70 @@ fn unescape_mount(raw: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bout_de_chemin() {
+        assert_eq!(path_fragment(" prod/lora/ "), Some("prod/lora/".into()));
+        assert_eq!(path_fragment("\"mes docs/x\""), Some("mes docs/x".into()));
+        assert_eq!(path_fragment("madison"), None);
+        assert_eq!(path_fragment("path:a/b"), None);
+        assert_eq!(path_fragment("a/b OR c"), None);
+        let p = Path::new("/home/j/x/Prod/lora/madison/modeles");
+        assert!(matches_fragment(p, "prod/lora/madison/modeles/"));
+        assert!(matches_fragment(p, "madison/mod"));
+        assert!(!matches_fragment(p, "lora/mod"));
+        assert!(!matches_fragment(Path::new("/a/modeles/b"), "modeles/"));
+        assert!(anchored("~/x/") && !anchored("x/y"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [
+            "x/prod/lora/madison/modeles",
+            "y/z/Prod/lora/madison/modeles",
+            "prod/autre",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("x/prod/lora/madison/modeles.txt"), "").unwrap();
+        let stop = AtomicBool::new(false);
+        let found = |q: &str| -> Vec<PathBuf> {
+            find_path(root, q, false, &stop)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| {
+                    e.path
+                        .strip_prefix(root.canonicalize().unwrap())
+                        .unwrap()
+                        .to_path_buf()
+                })
+                .collect()
+        };
+        // Dossier : les deux, le moins profond d'abord, casse ignorée.
+        assert_eq!(
+            found("prod/lora/madison/modeles/"),
+            vec![
+                PathBuf::from("x/prod/lora/madison/modeles"),
+                PathBuf::from("y/z/Prod/lora/madison/modeles")
+            ]
+        );
+        // Dernier nom commencé : dossier et fichier.
+        assert_eq!(found("lora/madison/mod").len(), 3);
+        assert_eq!(found("./prod/autre/"), vec![PathBuf::from("prod/autre")]);
+        // Un « / » en tête qui ne mène à rien depuis la racine : partout.
+        assert_eq!(found("/Prod/lora/madison/modeles/").len(), 2);
+        // Un lien symbolique vers un dossier se trouve comme un dossier.
+        fs::create_dir_all(root.join("apps/strip.info")).unwrap();
+        fs::create_dir_all(root.join("perso")).unwrap();
+        std::os::unix::fs::symlink("../apps/strip.info", root.join("perso/Strip.web")).unwrap();
+        for query in ["/Strip.web/", "strip.web/", "perso/strip"] {
+            assert_eq!(
+                found(query),
+                vec![PathBuf::from("perso/Strip.web")],
+                "{query}"
+            );
+        }
+    }
 
     #[test]
     fn system_mount_points_are_not_volumes() {

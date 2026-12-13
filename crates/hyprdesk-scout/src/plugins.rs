@@ -67,6 +67,12 @@ pub enum SearchBackend {
 pub struct Plugins {
     pub index: bool,
     pub backup: bool,
+    /// Sommes de contrôle dans les Informations (MLG-582).
+    pub checksum: bool,
+    /// Compresser et extraire, chiffrement compris (MLG-586).
+    pub archive: bool,
+    /// « Ouvrir dans un terminal », avec HyprTerm ou un autre (MLG-593).
+    pub terminal: bool,
     pub search: SearchBackend,
     pub network: Vec<Protocol>,
     pub connections: Vec<crate::network::SavedConnection>,
@@ -77,6 +83,9 @@ impl Default for Plugins {
         Self {
             index: true,
             backup: true,
+            checksum: true,
+            archive: true,
+            terminal: true,
             search: SearchBackend::Direct,
             network: Vec::new(),
             connections: Vec::new(),

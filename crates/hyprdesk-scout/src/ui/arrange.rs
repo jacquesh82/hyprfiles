@@ -35,6 +35,7 @@ impl<'a> Ui<'a> {
         let (element, shown) = match block {
             Block::Toolbar => (self.toolbar(browser), true),
             Block::Footer => (self.footer(browser), true),
+            Block::Status => (self.status_bar(browser), true),
             // La barre latérale se recompose elle-même en mode Disposition :
             // ses sections se glissent aussi.
             Block::Sidebar => {
@@ -50,11 +51,7 @@ impl<'a> Ui<'a> {
                     return None;
                 }
                 let element = self
-                    .panel(
-                        self.inspector(browser.tab(), false),
-                        self.design.surface,
-                        11.,
-                    )
+                    .panel(self.inspector(browser, false), self.design.surface, 11.)
                     .width(settings.inspector_width)
                     .height(Fill)
                     .padding(13)

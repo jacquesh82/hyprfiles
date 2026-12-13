@@ -94,6 +94,16 @@ impl Drop for Slot {
     }
 }
 
+/// Les sommes de contrôle du fichier choisi (MLG-582) : le résultat, si un
+/// calcul tourne, et la somme collée pour vérification.
+#[derive(Debug, Clone, Default)]
+pub struct Checksums {
+    pub path: PathBuf,
+    pub result: Option<Result<crate::checksum::Sums, String>>,
+    pub busy: bool,
+    pub expected: String,
+}
+
 /// L'occupation d'un dossier : le dernier résultat, et si un calcul tourne.
 #[derive(Debug, Clone)]
 pub struct Occupied {
@@ -122,6 +132,11 @@ pub struct Tab {
     pub occupancy: Option<Occupied>,
     pub occupancy_generation: u64,
     pub occupancy_cancel: Option<Cancel>,
+    pub checksums: Option<Checksums>,
+    pub checksum_generation: u64,
+    pub checksum_cancel: Option<Cancel>,
+    /// Place libre et taille du volume du dossier affiché (MLG-585).
+    pub free_space: Option<(PathBuf, u64, u64)>,
     pub thumbnail_generation: u64,
     pub thumbnail_cancel: Option<Cancel>,
     pub thumbnail_range: Range<usize>,
@@ -148,6 +163,10 @@ impl Tab {
             occupancy: None,
             occupancy_generation: 0,
             occupancy_cancel: None,
+            checksums: None,
+            checksum_generation: 0,
+            checksum_cancel: None,
+            free_space: None,
             thumbnail_generation: 0,
             thumbnail_cancel: None,
             thumbnail_range: 0..0,
@@ -191,7 +210,16 @@ impl Tab {
             cancel.store(true, Ordering::Relaxed);
         }
         self.clear_occupancy();
+        self.clear_checksums();
         self.thumbnail_range = 0..0;
+    }
+
+    /// Oublie les sommes de contrôle, et arrête leur calcul.
+    pub fn clear_checksums(&mut self) {
+        self.checksums = None;
+        if let Some(cancel) = self.checksum_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn clear_occupancy(&mut self) {
@@ -217,6 +245,7 @@ impl Drop for Tab {
             self.preview_cancel.take(),
             self.thumbnail_cancel.take(),
             self.occupancy_cancel.take(),
+            self.checksum_cancel.take(),
         ]
         .into_iter()
         .flatten()
@@ -251,7 +280,6 @@ impl Pane {
 }
 
 pub enum Dialog {
-    Actions,
     /// Menu contextuel, ouvert sous le pointeur (coordonnées de la fenêtre).
     Context {
         at: iced::Point,
@@ -259,6 +287,13 @@ pub enum Dialog {
     },
     /// Mot de passe pour reprendre en administrateur une opération refusée.
     Admin(Admin),
+    /// Archives chiffrées à extraire (MLG-586) : leur mot de passe, et si le
+    /// précédent était faux.
+    Unlock {
+        archives: Vec<PathBuf>,
+        password: crate::backend::Password,
+        wrong: bool,
+    },
     Jobs,
     Settings,
     Palette(String),
@@ -309,6 +344,8 @@ pub enum Menu {
     Tab(usize),
     /// L'en-tête de la vue Liste : les colonnes à montrer (MLG-577).
     Columns,
+    /// Le bouton ⋯ de la barre d'outils, ou la touche Menu (MLG-583).
+    Actions,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +392,38 @@ pub struct Browser {
     pub arrange: Option<crate::layout::Arrange>,
     /// Colonne de la liste redimensionnée par glissé (MLG-577).
     pub column_grab: Option<crate::columns::ColumnGrab>,
+    /// Chiffrement du formulaire « Compresser » (MLG-586).
+    pub secret: Secret,
+    /// Fenêtre de choix du dialogue Ouvrir / Enregistrer (MLG-597).
+    pub chooser: Option<Box<crate::chooser::Chooser>>,
+}
+
+/// Le chiffrement d'une archive à créer : case, mot de passe, confirmation.
+#[derive(Debug, Clone, Default)]
+pub struct Secret {
+    pub encrypt: bool,
+    pub password: crate::backend::Password,
+    pub confirm: crate::backend::Password,
+}
+
+impl Secret {
+    /// Ce qui manque pour chiffrer, ou `None` si tout y est.
+    pub fn problem(&self) -> Option<&'static str> {
+        if !self.encrypt {
+            None
+        } else if self.password.get().is_empty() {
+            Some("Enter a password")
+        } else if self.password.get() != self.confirm.get() {
+            Some("The passwords do not match")
+        } else {
+            None
+        }
+    }
+
+    /// Le mot de passe à poser, case cochée.
+    pub fn password(&self) -> Option<crate::backend::Password> {
+        (self.encrypt && !self.password.get().is_empty()).then(|| self.password.clone())
+    }
 }
 
 /// Éléments glissés depuis la vue.
@@ -399,6 +468,8 @@ impl Browser {
             drag: None,
             arrange: None,
             column_grab: None,
+            secret: Secret::default(),
+            chooser: None,
         }
     }
 
@@ -459,10 +530,92 @@ pub struct Look {
     pub full: bool,
 }
 
+/// Fenêtre d'archive (MLG-592) : le contenu d'une archive, ce qu'on en
+/// extrait et où.
+pub struct ArchiveView {
+    pub path: PathBuf,
+    /// Fenêtre d'où elle a été ouverte (« Afficher » y ouvre un onglet).
+    pub browser: window::Id,
+    pub state: ArchiveState,
+    /// Dossiers dépliés (chemins dans l'archive).
+    pub expanded: HashSet<String>,
+    /// Cochés : un dossier coché emporte son contenu.
+    pub selected: HashSet<String>,
+    /// Dossier où extraire, tel que saisi.
+    pub destination: String,
+    pub password: crate::backend::Password,
+    /// La liste ou une extraction a demandé un mot de passe.
+    pub ask_password: bool,
+    pub notice: Option<ArchiveNotice>,
+    /// Lecture en cours : une réponse plus ancienne est écartée.
+    pub generation: u64,
+}
+
+pub enum ArchiveState {
+    Loading,
+    Ready {
+        tree: std::sync::Arc<crate::archive_content::Tree>,
+        truncated: bool,
+    },
+    /// Noms chiffrés : la liste attend le mot de passe (`wrong` : celui
+    /// donné ne l'ouvre pas).
+    Locked {
+        wrong: bool,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveNotice {
+    /// Extraction lancée vers ce dossier.
+    Started(PathBuf),
+    Done(PathBuf),
+    Failed(String),
+}
+
+/// Gestes de la barre du dialogue Ouvrir / Enregistrer (MLG-597).
+#[derive(Debug, Clone)]
+pub enum ChooserAction {
+    Name(String),
+    Filter(usize),
+    /// Option de l'application : identifiant, valeur.
+    Choice(String, String),
+    /// Le bouton de validation.
+    Accept,
+    /// Entrée dans le champ du nom.
+    Submit,
+    Cancel,
+    /// Remplacer les fichiers qui existent (oui), ou revenir (non).
+    Replace(bool),
+}
+
+/// Gestes de la fenêtre d'archive.
+#[derive(Debug, Clone)]
+pub enum ArchiveAction {
+    /// Déplier ou replier un dossier.
+    Toggle(String),
+    /// Cocher ou décocher un élément.
+    Check(String, bool),
+    /// Tout cocher, ou rien.
+    All(bool),
+    Destination(String),
+    /// « Choisir… » : le portail de choix de dossier.
+    Choose,
+    Chosen(Result<Option<PathBuf>, String>),
+    Password(crate::backend::Password),
+    /// Relire la liste avec le mot de passe saisi.
+    Unlock,
+    /// Extraire : la sélection (`true`) ou tout.
+    Extract(bool),
+    /// Ouvrir ce dossier dans HyprFiles.
+    Reveal(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub enum Route {
     Local(PathBuf),
     Trash,
+    Recent,
     Search(PathBuf, String, crate::plugins::SearchBackend),
 }
 
@@ -471,6 +624,7 @@ impl From<Route> for Place {
         match route {
             Route::Local(path) => Self::Local(path),
             Route::Trash => Self::Trash,
+            Route::Recent => Self::Recent,
             Route::Search(root, query, backend) => Self::Search {
                 root,
                 query,
@@ -494,12 +648,18 @@ pub enum Action {
     Pref(PrefAction),
     File(FileAction),
     Peek(PeekAction),
+    /// Fenêtre d'archive (MLG-592).
+    Archive(ArchiveAction),
+    Chooser(ChooserAction),
 }
 
 /// Navigation, barre d'adresse et recherche.
 #[derive(Debug, Clone)]
 pub enum NavAction {
     Navigate(Route),
+    /// Ouvre le dossier qui contient ce chemin, le chemin sélectionné
+    /// (segments du chemin des Informations, MLG-579).
+    Reveal(PathBuf),
     Back,
     Forward,
     Parent,
@@ -607,6 +767,12 @@ pub enum ServiceAction {
     Plugins,
     IndexEnabled(bool),
     BackupEnabled(bool),
+    ChecksumEnabled(bool),
+    ArchiveEnabled(bool),
+    /// Plugin Terminal (MLG-593) : allumé, terminal choisi, commande saisie.
+    TerminalEnabled(bool),
+    TerminalChoice(crate::terminal::ChoiceKind),
+    TerminalCommand(String),
     OpenBackup,
     AddToBackup,
     TimeMachine,
@@ -675,6 +841,8 @@ pub enum PrefAction {
     SidebarWidth(f32),
     InspectorWidth(f32),
     RestoreSession(bool),
+    /// Double clic sur une image ou une vidéo : le Coup d'œil (MLG-595).
+    QuickLookMedia(bool),
     PreviewHex(bool),
 }
 
@@ -690,6 +858,13 @@ pub enum FileAction {
     OpenWithAlways(bool),
     /// Format choisi sous le nom de l'archive.
     ArchiveFormat(&'static str),
+    /// « Chiffrer avec un mot de passe » (MLG-586) ; .zip ou .7z seulement.
+    ArchiveEncrypt(bool),
+    ArchivePassword(crate::backend::Password),
+    ArchiveConfirm(crate::backend::Password),
+    /// Mot de passe d'une archive chiffrée à extraire, et sa validation.
+    UnlockPassword(crate::backend::Password),
+    SubmitUnlock,
     /// Extraire les archives choisies dans leur dossier.
     Extract,
     /// Dépôt des éléments glissés dans un dossier.
@@ -718,6 +893,8 @@ pub enum FileAction {
     Erase,
     Transfer(crate::operations::Collision),
     Undo,
+    /// Refaire ce qu'Annuler vient de défaire (MLG-602).
+    Redo,
     CancelJob,
 }
 
@@ -726,10 +903,18 @@ pub enum FileAction {
 pub enum PeekAction {
     /// Lire ou mettre en pause le son ou la vidéo de l'aperçu.
     Play,
+    /// Ouvrir la fenêtre de cette archive, depuis son aperçu (MLG-592).
+    OpenArchive(PathBuf),
     QuickLook,
     Zoom(f32),
     /// Recalcule l'occupation du dossier choisi.
     RefreshOccupancy,
+    /// Calcule les sommes de contrôle du fichier choisi (MLG-582).
+    Checksum,
+    /// La somme collée à vérifier ; une somme valide lance le calcul.
+    ChecksumExpected(String),
+    /// Copie une somme dans le presse-papiers.
+    CopyChecksum(String),
     Rotate,
     Fullscreen,
     LookStep(isize),

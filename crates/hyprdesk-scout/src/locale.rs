@@ -72,6 +72,15 @@ impl Lang {
         }
     }
 
+    /// « sélectionné » s'accorde en français ; « selected » ne varie pas.
+    pub fn selected(self, count: usize) -> &'static str {
+        match (self.0, count) {
+            (true, 1) => "sélectionné",
+            (true, _) => "sélectionnés",
+            (false, _) => "selected",
+        }
+    }
+
     pub fn get(self, label: &'static str) -> &'static str {
         if !self.0 {
             return label;
@@ -212,6 +221,49 @@ impl Lang {
             "Back" => "Précédent",
             "Forward" => "Suivant",
             "Parent folder" => "Dossier parent",
+            "Home folder" => "Dossier personnel",
+            "Encrypt with a password" => "Chiffrer avec un mot de passe",
+            "Requires 7-Zip (7zip package)" => "Demande 7-Zip (paquet 7zip)",
+            "Confirm password" => "Confirmer le mot de passe",
+            "AES-256. With .7z, file names are encrypted too." => {
+                "AES-256. En .7z, les noms des fichiers sont chiffrés aussi."
+            }
+            "Enter a password" => "Saisissez un mot de passe",
+            "The passwords do not match" => "Les mots de passe ne concordent pas",
+            "Only .zip and .7z can be encrypted" => "Seuls .zip et .7z se chiffrent",
+            "Encrypted archive" => "Archive chiffrée",
+            "This archive is protected by a password." => {
+                "Cette archive est protégée par un mot de passe."
+            }
+            "Wrong password. Try again." => "Mot de passe incorrect. Réessayez.",
+            "Extract" => "Extraire",
+            "Compression" => "Compression",
+            "zip, 7z, tar.gz, tar.xz, tar.zst, tar.bz2; encryption with 7-Zip" => {
+                "zip, 7z, tar.gz, tar.xz, tar.zst, tar.bz2 ; chiffrement par 7-Zip"
+            }
+            "zip, tar.gz, tar.xz, tar.zst, tar.bz2; install 7-Zip (7zip) for 7z and encryption" => {
+                "zip, tar.gz, tar.xz, tar.zst, tar.bz2 ; installez 7-Zip (7zip) pour 7z et le chiffrement"
+            }
+            "folder" => "dossier",
+            "folders" => "dossiers",
+            "file" => "fichier",
+            "files" => "fichiers",
+            "free of" => "libres sur",
+            "Hidden files shown" => "Fichiers cachés montrés",
+            "Hidden files hidden" => "Fichiers cachés masqués",
+            "Checksums" => "Sommes de contrôle",
+            "Compute checksums" => "Calculer les sommes",
+            "Computing checksums…" => "Calcul des sommes…",
+            "Click a checksum to copy it" => "Cliquez sur une somme pour la copier",
+            "Paste a checksum to verify" => "Coller une somme à vérifier",
+            "Not an MD5, SHA-1, SHA-256 or SHA-512 checksum" => {
+                "Ni MD5, ni SHA-1, ni SHA-256, ni SHA-512"
+            }
+            "Matches" => "Concorde",
+            "Does not match" => "Ne concorde pas",
+            "MD5, SHA-1, SHA-256 and SHA-512 in Get Info" => {
+                "MD5, SHA-1, SHA-256 et SHA-512 dans les Informations"
+            }
             "Open" => "Ouvrir",
             "Open in new tab" => "Ouvrir dans un onglet",
             "Open in new window" => "Ouvrir dans une fenêtre",
@@ -328,6 +380,16 @@ impl Lang {
             "Create symbolic link" => "Créer un lien symbolique",
             "Create hard link" => "Créer un lien physique",
             "Open in terminal" => "Ouvrir dans un terminal",
+            "Terminal" => "Terminal",
+            "Like the desktop" => "Comme le bureau",
+            "Other command…" => "Autre commande…",
+            "Terminal to use" => "Terminal à utiliser",
+            "“Open in terminal” on a folder and on the background; terminal apps open there too" => {
+                "« Ouvrir dans un terminal » sur un dossier et sur le fond ; les applications en terminal s’y ouvrent aussi"
+            }
+            "The folder and the command are added in the way of known terminals; otherwise -e" => {
+                "Le dossier et la commande sont ajoutés à la façon des terminaux connus ; sinon -e"
+            }
             // MLG-564 : applications et archives du menu contextuel.
             "Open with" => "Ouvrir avec",
             "Open with…" => "Ouvrir avec…",
@@ -365,6 +427,9 @@ impl Lang {
             "Stop on conflict" => "Arrêter en cas de conflit",
             "Copy or move files" => "Copier ou déplacer des fichiers",
             "Undo" => "Annuler l’opération",
+            "Redo" => "Rétablir l’opération",
+            "Nothing to undo" => "Rien à annuler",
+            "Nothing to redo" => "Rien à rétablir",
             "Cancel" => "Annuler",
             "Close" => "Fermer",
             "Confirm" => "Confirmer",
@@ -372,6 +437,38 @@ impl Lang {
             "Working…" => "En cours…",
             "Completed" => "Terminé",
             "Cancelled" => "Annulé",
+            "list truncated" => "liste tronquée",
+            "Reading the archive…" => "Lecture de l'archive…",
+            "Extract to" => "Extraire dans",
+            "Choose…" => "Choisir…",
+            "Extracting to" => "Extraction vers",
+            "Extracted to" => "Extrait dans",
+            "Show" => "Afficher",
+            "Extract selection" => "Extraire la sélection",
+            "Extract all" => "Tout extraire",
+            "No folder chooser: type the path" => "Pas de sélecteur de dossier : saisir le chemin",
+            "Choose a folder to extract to" => "Choisir un dossier où extraire",
+            "Open archive…" => "Ouvrir l'archive…",
+            "Empty archive" => "Archive vide",
+            "Contents" => "Contenu",
+            "Keep it" => "Garder l'existant",
+            "Recent" => "Récents",
+            "No recent files" => "Aucun fichier récent",
+            "Replace" => "Remplacer",
+            "File name" => "Nom du fichier",
+            "Files to save:" => "Fichiers à enregistrer :",
+            "Choose a file" => "Choisissez un fichier",
+            "Choose a folder" => "Choisissez un dossier",
+            "Give the file a name" => "Donnez un nom au fichier",
+            "This name is reserved" => "Ce nom est réservé",
+            "This folder does not exist" => "Ce dossier n'existe pas",
+            "Double-click an image or a video: Quick Look" => {
+                "Double clic sur une image ou une vidéo : Coup d'œil"
+            }
+            "uncompressed" => "décompressés",
+            "Its names are encrypted: open it to give the password." => {
+                "Ses noms sont chiffrés : l'ouvrir pour donner le mot de passe."
+            }
             "Failed" => "Échec",
             "Skipped" => "Ignorés",
             "No file operations yet" => "Aucune opération pour le moment",
@@ -387,6 +484,7 @@ impl Lang {
             "Text size" => "Taille du texte",
             "Sidebar width" => "Largeur de la barre latérale",
             "List columns" => "Colonnes de la liste",
+            "List columns…" => "Colonnes de la liste…",
             "Reset columns" => "Colonnes d’origine",
             "Inspector width" => "Largeur de l’inspecteur",
             "Restore session" => "Restaurer la session",
@@ -402,6 +500,7 @@ impl Lang {
             "Sidebar" => "Barre latérale",
             "Inspector" => "Inspecteur",
             "Status bar" => "Barre d’état",
+            "Path bar" => "Barre de chemin",
             "Files" => "Fichiers",
             "Sections" => "Sections",
             "hidden" => "masqué",

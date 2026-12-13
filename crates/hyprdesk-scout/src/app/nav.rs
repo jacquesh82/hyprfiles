@@ -11,6 +11,18 @@ impl App {
     ) -> Task<Message> {
         match action {
             NavAction::Navigate(route) => return self.navigate(id, browser, route.into(), true),
+            NavAction::Reveal(path) => {
+                let Some(parent) = path.parent().map(Path::to_path_buf) else {
+                    return Task::none();
+                };
+                if matches!(browser.dialog, Some(Dialog::Properties)) {
+                    browser.dialog = None;
+                }
+                let load = self.navigate(id, browser, Place::Local(parent), true);
+                // Lu quand la liste arrive : l'élément y est sélectionné.
+                browser.tab_mut().reveal = Some(path);
+                return load;
+            }
             NavAction::Back | NavAction::Forward => {
                 let tab = browser.tab_mut();
                 let reverse = matches!(action, NavAction::Back);
@@ -35,7 +47,7 @@ impl App {
                         path.parent().map(|path| Place::Local(path.to_path_buf()))
                     }
                     Place::Search { root, .. } => Some(Place::Local(root.clone())),
-                    Place::Trash => Some(Place::Local(self.roots.home.clone())),
+                    Place::Trash | Place::Recent => Some(Place::Local(self.roots.home.clone())),
                 };
                 if let Some(place) = next {
                     return self.navigate(id, browser, place, true);

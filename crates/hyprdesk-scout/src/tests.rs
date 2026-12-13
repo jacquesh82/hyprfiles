@@ -148,6 +148,66 @@ fn search_filters_and_leaves_symlink_loops_and_credentials_out() {
 }
 
 #[test]
+fn rename_and_tags_undo_then_redo() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("a.txt");
+    fs::write(&file, b"x").unwrap();
+    let cancel = Cancel::default();
+    let renamed = operations::execute(
+        Operation::Rename {
+            source: file.clone(),
+            name: "b.txt".into(),
+        },
+        &cancel,
+        |_| {},
+    );
+    let target = temp.path().join("b.txt");
+    assert!(target.exists());
+    let undone = operations::execute(
+        Operation::History {
+            steps: renamed.undo,
+            redo: false,
+        },
+        &cancel,
+        |_| {},
+    );
+    assert!(file.exists() && !target.exists(), "{:?}", undone.errors);
+    assert_eq!(undone.relocations, vec![(target.clone(), file.clone())]);
+    operations::execute(
+        Operation::History {
+            steps: undone.undo,
+            redo: true,
+        },
+        &cancel,
+        |_| {},
+    );
+    assert!(target.exists() && !file.exists());
+
+    let db = temp.path().join("tags.sqlite");
+    let tagged = operations::execute(
+        Operation::Tags {
+            paths: vec![target.clone()],
+            db: db.clone(),
+            tag: "rouge".into(),
+            set: true,
+        },
+        &cancel,
+        |_| {},
+    );
+    let store = crate::metadata::Store::open(&db, false).unwrap();
+    assert_eq!(store.get(&target).unwrap(), vec!["rouge".to_string()]);
+    operations::execute(
+        Operation::History {
+            steps: tagged.undo,
+            redo: false,
+        },
+        &cancel,
+        |_| {},
+    );
+    assert!(store.get(&target).unwrap().is_empty());
+}
+
+#[test]
 fn copy_preserves_symlinks_and_never_overwrites() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
@@ -173,11 +233,48 @@ fn copy_preserves_symlinks_and_never_overwrites() {
     assert_eq!(fs::read(destination.join(&raw)).unwrap(), b"existing");
     let kept = destination.join(OsString::from_vec(b"n\xff x (1).txt".to_vec()));
     assert_eq!(fs::read(&kept).unwrap(), b"source");
-    assert_eq!(
-        operations::execute(Operation::Undo(result.undo), &cancel, |_| {}).completed,
-        1
+    // Annulée, la copie va à la corbeille ; rétablie, elle en revient ;
+    // annulée de nouveau, elle y retourne (MLG-602).
+    let undone = operations::execute(
+        Operation::History {
+            steps: result.undo,
+            redo: false,
+        },
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(undone.completed, 1, "{:?}", undone.errors);
+    assert!(!kept.exists());
+    assert_eq!(undone.history, Some(false));
+    assert!(matches!(
+        undone.undo.as_slice(),
+        [operations::Step::Trashed { .. }]
+    ));
+    let redone = operations::execute(
+        Operation::History {
+            steps: undone.undo,
+            redo: true,
+        },
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(redone.completed, 1, "{:?}", redone.errors);
+    assert_eq!(fs::read(&kept).unwrap(), b"source");
+    let again = operations::execute(
+        Operation::History {
+            steps: redone.undo,
+            redo: false,
+        },
+        &cancel,
+        |_| {},
     );
     assert!(!kept.exists());
+    // Ce que le test a mis à la corbeille du volume n'y reste pas.
+    for step in again.undo {
+        if let operations::Step::Trashed { item, .. } = step {
+            let _ = trash::os_limited::purge_all([item]);
+        }
+    }
     let link = source.join("link");
     symlink("../never-resolve", &link).unwrap();
     let copy = operations::execute(
@@ -1421,6 +1518,7 @@ fn compress_then_extract_roundtrips_without_overwriting() {
             Operation::Compress {
                 sources: sources.clone(),
                 archive: root.join(&name),
+                password: None,
             },
             &Cancel::default(),
             |_| {},
@@ -1441,7 +1539,10 @@ fn compress_then_extract_roundtrips_without_overwriting() {
         let copy = out.path().join(placed.file_name().unwrap());
         fs::copy(&placed, &copy).unwrap();
         let outcome = operations::execute(
-            Operation::Extract(vec![copy.clone()]),
+            Operation::Extract {
+                archives: vec![copy.clone()],
+                password: None,
+            },
             &Cancel::default(),
             |_| {},
         );
@@ -1474,6 +1575,7 @@ fn compress_then_extract_roundtrips_without_overwriting() {
         Operation::Compress {
             sources: vec![root.join("dir")],
             archive: root.join("solo.tar.gz"),
+            password: None,
         },
         &Cancel::default(),
         |_| {},
@@ -1483,7 +1585,10 @@ fn compress_then_extract_roundtrips_without_overwriting() {
     fs::rename(root.join("solo.tar.gz"), out.path().join("solo.tar.gz")).unwrap();
     fs::create_dir(out.path().join("dir")).unwrap();
     operations::execute(
-        Operation::Extract(vec![out.path().join("solo.tar.gz")]),
+        Operation::Extract {
+            archives: vec![out.path().join("solo.tar.gz")],
+            password: None,
+        },
         &Cancel::default(),
         |_| {},
     );
@@ -1491,4 +1596,209 @@ fn compress_then_extract_roundtrips_without_overwriting() {
         fs::read_to_string(out.path().join("dir (2)/inner.txt")).unwrap(),
         "inner"
     );
+}
+
+// MLG-586 : archives chiffrées.
+
+#[test]
+fn an_encrypted_archive_asks_for_its_password_then_opens() {
+    use crate::backend::Password;
+    if crate::archive::seven_zip().is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/secret.txt"), "confidential payload").unwrap();
+    fs::write(root.join("dir/-dash.txt"), "dash").unwrap();
+    for format in [".zip", ".7z"] {
+        let archive = root.join(format!("locked{format}"));
+        let outcome = operations::execute(
+            Operation::Compress {
+                sources: vec![root.join("dir")],
+                archive: archive.clone(),
+                password: Some(Password::new("p4ss word".into())),
+            },
+            &Cancel::default(),
+            |_| {},
+        );
+        assert!(outcome.errors.is_empty(), "{format}: {:?}", outcome.errors);
+        // Le contenu n'est pas lisible dans l'archive (en zip, les noms le
+        // restent ; en 7z, eux aussi sont chiffrés).
+        let bytes = fs::read(&archive).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"confidential"), "{format}");
+        if format == ".7z" {
+            assert!(!has(b"secret.txt"), "noms chiffrés en 7z");
+        }
+        let extract = |password: Option<&str>| {
+            operations::execute(
+                Operation::Extract {
+                    archives: vec![archive.clone()],
+                    password: password.map(|p| Password::new(p.into())),
+                },
+                &Cancel::default(),
+                |_| {},
+            )
+        };
+        // Sans mot de passe : verrouillée, pas une erreur.
+        let outcome = extract(None);
+        assert_eq!(outcome.locked, vec![archive.clone()], "{format}");
+        assert!(
+            !outcome.wrong_password && outcome.errors.is_empty(),
+            "{format}"
+        );
+        // Faux : encore verrouillée, et dit faux.
+        let outcome = extract(Some("nope"));
+        assert_eq!(outcome.locked, vec![archive.clone()], "{format}");
+        assert!(outcome.wrong_password, "{format}");
+        // Le bon : le dossier sort, intact ; rien de traînant.
+        let outcome = extract(Some("p4ss word"));
+        assert!(
+            outcome.locked.is_empty() && outcome.errors.is_empty(),
+            "{format}: {:?}",
+            outcome.errors
+        );
+        let out = root.join("dir (2)");
+        assert_eq!(
+            fs::read_to_string(out.join("secret.txt")).unwrap(),
+            "confidential payload"
+        );
+        assert_eq!(fs::read_to_string(out.join("-dash.txt")).unwrap(), "dash");
+        fs::remove_dir_all(&out).unwrap();
+    }
+    let leftovers: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".hyprfiles"))
+        .collect();
+    assert!(leftovers.is_empty());
+    // Un format sans chiffrement refuse le mot de passe.
+    let outcome = operations::execute(
+        Operation::Compress {
+            sources: vec![root.join("dir")],
+            archive: root.join("plain.tar.gz"),
+            password: Some(Password::new("x".into())),
+        },
+        &Cancel::default(),
+        |_| {},
+    );
+    assert_eq!(outcome.errors.len(), 1);
+}
+
+#[test]
+fn the_archive_secret_needs_a_matching_password() {
+    use crate::{backend::Password, browser::Secret};
+    let mut secret = Secret::default();
+    assert_eq!(secret.problem(), None);
+    assert!(secret.password().is_none());
+    secret.encrypt = true;
+    assert_eq!(secret.problem(), Some("Enter a password"));
+    secret.password = Password::new("a".into());
+    secret.confirm = Password::new("b".into());
+    assert_eq!(secret.problem(), Some("The passwords do not match"));
+    secret.confirm = Password::new("a".into());
+    assert_eq!(secret.problem(), None);
+    assert_eq!(secret.password().unwrap().get(), "a");
+}
+
+#[test]
+fn a_disabled_plugin_leaves_the_command_palette() {
+    let lang = crate::locale::Lang::new(Some("en"));
+    let mut plugins = crate::plugins::Plugins::default();
+    let labels = |plugins: &crate::plugins::Plugins, query: &str| -> Vec<&'static str> {
+        crate::app::palette_actions(lang, plugins, query)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    };
+    assert!(labels(&plugins, "compress").contains(&"Compress…"));
+    assert!(labels(&plugins, "extract").contains(&"Extract here"));
+    plugins.archive = false;
+    assert!(!labels(&plugins, "compress").contains(&"Compress…"));
+    assert!(!labels(&plugins, "extract").contains(&"Extract here"));
+    assert!(labels(&plugins, "terminal").contains(&"Open in terminal"));
+    // Plugin Terminal coupé (MLG-593) : plus d'« Ouvrir dans un terminal ».
+    plugins.terminal = false;
+    assert!(!labels(&plugins, "terminal").contains(&"Open in terminal"));
+}
+
+#[test]
+fn animated_gif_and_apng_play_their_frames() {
+    use image::{Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let gif = temp.path().join("anim.gif");
+    {
+        let mut encoder = GifEncoder::new(fs::File::create(&gif).unwrap());
+        for shade in [0u8, 128, 255] {
+            let image = RgbaImage::from_pixel(40, 30, image::Rgba([shade, 0, 0, 255]));
+            encoder
+                .encode_frame(Frame::from_parts(
+                    image,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(50, 1),
+                ))
+                .unwrap();
+        }
+    }
+    let entry = scout_fs::entry(gif).unwrap();
+    let Ok(preview::Preview::Animation { frames, dimensions }) =
+        preview::load_page(&entry, 1600, 1, false, &Cancel::default())
+    else {
+        panic!("pas d’animation");
+    };
+    assert_eq!(dimensions, (40, 30));
+    assert_eq!(frames.frames.len(), 3);
+    assert_eq!(frames.total, Duration::from_millis(150));
+    assert_eq!(frames.tick(), Duration::from_millis(50));
+    // La boucle : 160 ms tombe sur la première image.
+    let first = format!("{:?}", frames.frames[0].0);
+    assert_eq!(
+        format!("{:?}", frames.at(Duration::from_millis(160))),
+        first
+    );
+    assert_ne!(format!("{:?}", frames.at(Duration::from_millis(60))), first);
+    // Une vignette reste fixe.
+    assert!(matches!(
+        preview::load(&entry, 128, &Cancel::default()),
+        Ok(preview::Preview::Image { .. })
+    ));
+    // Un PNG fixe n'est pas une animation.
+    let png = temp.path().join("fixe.png");
+    RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+        .save(&png)
+        .unwrap();
+    assert!(matches!(
+        preview::load_page(
+            &scout_fs::entry(png).unwrap(),
+            1600,
+            1,
+            false,
+            &Cancel::default()
+        ),
+        Ok(preview::Preview::Image { .. })
+    ));
+    // Un APNG fait par ffmpeg, s'il est là.
+    let apng = temp.path().join("anim.png");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=1:size=32x24:rate=5")
+        .args(["-plays", "0", "-f", "apng"])
+        .arg(&apng)
+        .status()
+        .is_ok_and(|status| status.success());
+    if made {
+        assert!(matches!(
+            preview::load_page(
+                &scout_fs::entry(apng).unwrap(),
+                1600,
+                1,
+                false,
+                &Cancel::default()
+            ),
+            Ok(preview::Preview::Animation { .. })
+        ));
+    }
 }

@@ -4,11 +4,14 @@ use super::*;
 use iced::widget::column;
 
 impl<'a> Ui<'a> {
-    pub(super) fn inspector(self, tab: &'a Tab, full: bool) -> El<'a> {
+    pub(super) fn inspector(self, browser: &'a Browser, full: bool) -> El<'a> {
+        let tab = browser.tab();
         let slot = tab.slot();
-        let mut fields = column![self.heading(self.tr_label("Get Info"))]
-            .spacing(11)
-            .width(Fill);
+        // En fenêtre, son titre dit déjà « Informations ».
+        let mut fields = column![].spacing(11).width(Fill);
+        if !full {
+            fields = fields.push(self.heading(self.tr_label("Get Info")));
+        }
         if slot.selected.len() > 1 {
             fields = fields.push(self.body(format!(
                 "{} {}",
@@ -30,7 +33,7 @@ impl<'a> Ui<'a> {
                 .trash
                 .as_ref()
                 .map_or_else(|| entry.path.clone(), |trash| trash.original_path());
-            let mut properties = vec![
+            let properties = [
                 ("Type", self.lang.kind(entry.kind).into()),
                 (
                     "Size",
@@ -43,27 +46,242 @@ impl<'a> Ui<'a> {
                 ("Modified", date(entry.modified)),
                 ("Permissions", format!("{:04o}", entry.mode & 0o7777)),
                 ("Owner", format!("UID {} · GID {}", entry.uid, entry.gid)),
-                ("Path", path.display().to_string()),
             ];
+            let mut extra = Vec::new();
             if let Some((
                 _,
-                Ok(Preview::Image { dimensions, .. } | Preview::Document { dimensions, .. }),
+                Ok(
+                    Preview::Image { dimensions, .. }
+                    | Preview::Animation { dimensions, .. }
+                    | Preview::Document { dimensions, .. },
+                ),
             )) = &tab.preview
             {
-                properties.push(("Dimensions", format!("{} × {}", dimensions.0, dimensions.1)));
+                extra.push(("Dimensions", format!("{} × {}", dimensions.0, dimensions.1)));
             }
             if let Some((_, Ok(Preview::Link(path)))) = &tab.preview {
-                properties.push(("Link target", path.display().to_string()));
+                extra.push(("Link target", path.display().to_string()));
             }
+            let field = |label, value| {
+                column![self.caption(self.tr_label(label)), self.body(value)].spacing(3)
+            };
             for (label, value) in properties {
-                fields = fields
-                    .push(column![self.caption(self.tr_label(label)), self.body(value)].spacing(3));
+                fields = fields.push(field(label, value));
             }
-            fields = fields.push(self.control("Quick Look", Action::Peek(PeekAction::QuickLook)));
+            // Le chemin, cliquable (MLG-579), entre la fiche et l'aperçu.
+            fields = fields.push(
+                column![self.caption(self.tr_label("Path")), self.path_links(&path)].spacing(3),
+            );
+            for (label, value) in extra {
+                fields = fields.push(field(label, value));
+            }
+            // Contenu d'une archive (MLG-592) : son résumé, l'ouvrir.
+            if let Some((
+                path,
+                Ok(Preview::Archive {
+                    tree,
+                    truncated,
+                    locked,
+                }),
+            )) = &tab.preview
+                && path == &entry.path
+            {
+                fields = fields.push(self.archive_summary(entry, tree, *truncated, *locked));
+            }
+            if self.app.settings.plugins.checksum && !entry.is_dir() {
+                fields = fields.push(self.checksums(tab, entry));
+            }
+            fields = fields.push(self.info_actions(browser));
         } else {
             fields = fields.push(self.caption(self.tr_label("No selection")));
         }
-        scrollable(fields).width(Fill).into()
+        // Marge à droite : le texte ne passe plus sous la barre de défilement.
+        scrollable(container(fields).padding(iced::Padding::ZERO.right(12)))
+            .width(Fill)
+            .into()
+    }
+
+    /// Le chemin des Informations, segment par segment (MLG-579) : un clic
+    /// sur un dossier l'ouvre, l'élément suivant du chemin sélectionné ; un
+    /// clic sur le nom ouvre le dossier de l'élément, l'élément sélectionné.
+    /// Les segments passent à la ligne entre eux.
+    pub(super) fn path_links(self, path: &Path) -> El<'a> {
+        let d = self.design;
+        let mut segments = row![];
+        for (label, target) in path_segments(path) {
+            segments = segments.push(
+                self.link(
+                    text(label).size(self.size()).font(d.typography.body),
+                    Action::Nav(NavAction::Reveal(target)),
+                )
+                .padding([1, 0]),
+            );
+        }
+        segments.wrap().into()
+    }
+
+    /// Section Actions des Informations (MLG-584) : ce que propose le clic
+    /// droit sur l'élément, groupe par groupe, en boutons qui passent à la
+    /// ligne ; « Informations » elle-même écartée.
+    fn info_actions(self, browser: &'a Browser) -> El<'a> {
+        let d = self.design;
+        let mut section = column![self.caption(self.tr_label("Actions"))]
+            .spacing(6)
+            .width(Fill);
+        if browser.tab().slot().selected.is_empty() {
+            return section
+                .push(self.control("Quick Look", Action::Peek(PeekAction::QuickLook)))
+                .into();
+        }
+        for group in self.menu_groups(browser, Menu::Items) {
+            let mut line = row![].spacing(4);
+            let mut any = false;
+            for (label, _, action, danger) in group {
+                if matches!(action, Action::Panel(PanelAction::Properties)) {
+                    continue;
+                }
+                let label: Cow<'static, str> = match label {
+                    Cow::Borrowed(label) => Cow::Borrowed(self.tr_label(label)),
+                    owned => owned,
+                };
+                any = true;
+                line = line.push(
+                    self.button(
+                        text(label)
+                            .size(self.size() - 1.)
+                            .font(d.typography.body)
+                            .color(if danger { d.danger } else { d.ink }),
+                        Some(action),
+                        false,
+                    )
+                    .padding([4, 8])
+                    .style(move |_, status| {
+                        let over =
+                            matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: fill(if over {
+                                mix(d.raised, d.accent, 0.18)
+                            } else {
+                                d.raised
+                            }),
+                            text_color: d.ink,
+                            border: Border {
+                                radius: 7.0.into(),
+                                width: 1.,
+                                color: d.line,
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            }
+            if any {
+                section = section.push(line.wrap().vertical_spacing(4));
+            }
+        }
+        section.into()
+    }
+
+    /// Un texte qui se clique comme un lien : accent, fond au survol.
+    fn link(self, content: impl Into<El<'a>>, action: Action) -> widget::Button<'a, Message> {
+        let d = self.design;
+        button(content)
+            .on_press(self.act(action))
+            .style(move |_, status| {
+                let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if over {
+                        fill(mix(d.raised, d.accent, 0.18))
+                    } else {
+                        None
+                    },
+                    text_color: if over { d.ink } else { d.accent },
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+    }
+
+    /// Sommes de contrôle du fichier (MLG-582) : « Calculer », puis MD5,
+    /// SHA-1, SHA-256 et SHA-512, chacune copiée d'un clic ; une somme
+    /// collée est comparée à celle de même longueur.
+    fn checksums(self, tab: &'a Tab, entry: &'a Entry) -> El<'a> {
+        use crate::checksum::{Verdict, normalize, verdict};
+        let d = self.design;
+        let state = tab.checksums.as_ref().filter(|c| c.path == entry.path);
+        let mut c = column![self.caption(self.tr_label("Checksums"))]
+            .spacing(6)
+            .width(Fill);
+        let sums = match state.and_then(|s| s.result.as_ref()) {
+            Some(Ok(sums)) => Some(sums),
+            _ => None,
+        };
+        match (state, sums) {
+            (_, Some(sums)) => {
+                for (algo, sum) in sums {
+                    c = c.push(
+                        column![
+                            self.caption(algo.name()),
+                            self.link(
+                                text(sum.as_str())
+                                    .size(self.size() - 1.)
+                                    .font(d.typography.mono)
+                                    .wrapping(text::Wrapping::Glyph),
+                                Action::Peek(PeekAction::CopyChecksum(sum.clone())),
+                            )
+                            .padding([1, 2]),
+                        ]
+                        .spacing(1),
+                    );
+                }
+                c = c.push(self.caption(self.tr_label("Click a checksum to copy it")));
+            }
+            (Some(state), None) if state.busy => {
+                c = c.push(self.caption(self.tr_label("Computing checksums…")));
+            }
+            (state, None) => {
+                if let Some(Err(error)) = state.and_then(|s| s.result.as_ref()) {
+                    c = c.push(self.caption(error.as_str()).color(d.danger));
+                }
+                c = c.push(self.control("Compute checksums", Action::Peek(PeekAction::Checksum)));
+            }
+        }
+        let expected = state.map_or("", |s| s.expected.as_str());
+        c = c.push(
+            text_input(self.tr_label("Paste a checksum to verify"), expected)
+                .on_input(move |value| self.act(Action::Peek(PeekAction::ChecksumExpected(value))))
+                .on_submit(self.act(Action::Peek(PeekAction::Checksum)))
+                .padding(6)
+                .size(self.size() - 1.)
+                .font(d.typography.mono),
+        );
+        let message = match (sums, normalize(expected)) {
+            _ if expected.trim().is_empty() => None,
+            (_, None) => Some((
+                self.tr_label("Not an MD5, SHA-1, SHA-256 or SHA-512 checksum")
+                    .to_owned(),
+                d.danger,
+            )),
+            (Some(sums), Some(_)) => match verdict(expected, sums) {
+                Verdict::Matches(algo) => Some((
+                    format!("{} · {}", self.tr_label("Matches"), algo.name()),
+                    d.success,
+                )),
+                Verdict::Differs(algo) => Some((
+                    format!("{} · {}", self.tr_label("Does not match"), algo.name()),
+                    d.danger,
+                )),
+                Verdict::Empty | Verdict::Invalid => None,
+            },
+            (None, Some(_)) => None,
+        };
+        if let Some((message, color)) = message {
+            c = c.push(self.body(message).color(color));
+        }
+        c.into()
     }
 
     pub(super) fn preview(self, tab: &'a Tab, zoom: f32, turns: u8) -> El<'a> {
@@ -98,6 +316,11 @@ impl<'a> Ui<'a> {
         match preview {
             Ok(Preview::Image { handle, dimensions }) => {
                 self.picture(handle, *dimensions, zoom, turns)
+            }
+            // L'image du moment ; l'abonnement d'animation redessine au
+            // rythme des images (MLG-603).
+            Ok(Preview::Animation { frames, dimensions }) => {
+                self.picture(frames.current(), *dimensions, zoom, turns)
             }
             // Une page d'un document de bureautique (MLG-463), comme une
             // image ; la note dit les pages au-delà des premières.
@@ -180,6 +403,11 @@ impl<'a> Ui<'a> {
                         .center(Fill)
                         .into(),
                 };
+                // Un clic sur l'image lance ou suspend la lecture (MLG-603).
+                let art: El<'a> = iced::widget::mouse_area(art)
+                    .on_press(self.act(Action::Peek(PeekAction::Play)))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .into();
                 let playing = player.is_some_and(|p| p.playing());
                 let mut transport = row![self.control(
                     if playing { "Pause" } else { "Play" },
@@ -261,6 +489,11 @@ impl<'a> Ui<'a> {
             .center(Fill)
             .padding(16)
             .into(),
+            Ok(Preview::Archive {
+                tree,
+                truncated,
+                locked,
+            }) => self.archive_preview(entry, tree, *truncated, *locked),
             Ok(Preview::Details) => {
                 let mut body = column![
                     self.file_icon(Some(entry), 82.),
@@ -523,4 +756,32 @@ impl<'a> Ui<'a> {
         }
         bars.into()
     }
+}
+
+/// Les segments cliquables d'un chemin (MLG-579) : `/`, puis chaque dossier
+/// suivi de `/`, puis le nom ; chacun avec le chemin à montrer sélectionné
+/// dans son dossier : l'élément suivant du chemin, l'élément lui-même pour
+/// son nom et pour son dossier.
+pub(crate) fn path_segments(path: &Path) -> Vec<(String, PathBuf)> {
+    let parts: Vec<_> = path.components().collect();
+    let mut prefix = PathBuf::new();
+    let mut prefixes = Vec::with_capacity(parts.len());
+    for part in &parts {
+        prefix.push(part);
+        prefixes.push(prefix.clone());
+    }
+    let last = parts.len().saturating_sub(1);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let name = part.as_os_str().to_string_lossy();
+            let label = match part {
+                std::path::Component::RootDir => "/".to_owned(),
+                _ if index < last => format!("{name}/"),
+                _ => name.into_owned(),
+            };
+            (label, prefixes[(index + 1).min(last)].clone())
+        })
+        .collect()
 }

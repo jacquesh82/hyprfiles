@@ -44,7 +44,11 @@ impl App {
                 let Some(Dialog::Palette(query)) = browser.dialog.take() else {
                     return Task::none();
                 };
-                if let Some((_, action)) = palette_actions(self.lang, &query).into_iter().next() {
+                if let Some((_, action)) =
+                    palette_actions(self.lang, &self.settings.plugins, &query)
+                        .into_iter()
+                        .next()
+                {
                     return self.action(id, browser, action);
                 }
             }
@@ -67,9 +71,13 @@ impl App {
                     }
                     TextCommand::Compress => {
                         let paths = selected_paths(browser);
-                        if paths.is_empty() || local_destination(browser).is_none() {
+                        if !self.settings.plugins.archive
+                            || paths.is_empty()
+                            || local_destination(browser).is_none()
+                        {
                             return Task::none();
                         }
+                        browser.secret = Default::default();
                         crate::archive::suggested_name(&paths)
                     }
                     _ => String::new(),
