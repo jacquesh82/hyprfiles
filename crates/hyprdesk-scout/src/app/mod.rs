@@ -743,6 +743,28 @@ impl App {
         Task::batch([listing, free])
     }
 
+    /// L'inspecteur, le Coup d'œil ou les Propriétés montrent l'aperçu, quelle
+    /// que soit la vue.
+    fn previews_open(inspector: bool, browser: &Browser) -> bool {
+        inspector
+            || browser.quicklook.is_some()
+            || matches!(browser.dialog, Some(Dialog::Properties))
+    }
+
+    /// Rend les aperçus que plus rien ne montre (Coup d'œil ou Propriétés
+    /// fermés) : une image animée tient des dizaines de Mio, et la redessiner
+    /// réveillait la fenêtre à chaque image (MLG-636).
+    fn release_previews(inspector: bool, browser: &mut Browser) {
+        if Self::previews_open(inspector, browser) {
+            return;
+        }
+        for tab in browser.panes.iter_mut().flat_map(|pane| &mut pane.tabs) {
+            if !tab.mode.previews() {
+                tab.clear_preview();
+            }
+        }
+    }
+
     fn update_preview(
         &mut self,
         id: window::Id,
@@ -751,11 +773,8 @@ impl App {
     ) -> Task<Message> {
         Self::chooser_follow(browser);
         let enabled = force
-            || self.settings.inspector
-            || browser.quicklook.is_some()
-            || matches!(browser.dialog, Some(Dialog::Properties))
-            || browser.tab().mode == Mode::Gallery
-            || browser.tab().mode == Mode::Columns;
+            || Self::previews_open(self.settings.inspector, browser)
+            || browser.tab().mode.previews();
         let tab = browser.tab_mut();
         let current = tab
             .slot()
@@ -987,15 +1006,17 @@ impl App {
             return Task::none();
         }
         let edge = thumb_edge(mode, self.settings.icon_size);
-        let queue: Vec<_> = slot.entries[range.clone()]
+        let mut queue: Vec<_> = slot.entries[range.clone()]
             .iter()
-            .filter(|entry| entry.kind == Kind::Image && !entry.link)
+            .filter(|entry| preview::has_thumbnail(entry))
             .filter_map(|entry| {
                 let key = preview::Key::new(entry, edge);
                 self.thumbnails.needs(&key).then(|| (key, entry.clone()))
             })
             .take(100)
             .collect();
+        // Les images d'abord : une vidéo demande un outil externe.
+        queue.sort_by_key(|(_, entry)| preview::is_video(entry));
         tab.thumbnail_range = range;
         if let Some(cancel) = tab.thumbnail_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -1021,11 +1042,7 @@ impl App {
                 let flag = cancel.clone();
                 let handle = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    if let Ok(Preview::Image { handle, .. }) = preview::load(&entry, edge, &flag) {
-                        Some(handle)
-                    } else {
-                        None
-                    }
+                    preview::thumbnail(&entry, edge, &flag)
                 })
                 .await
                 .ok()
@@ -1076,6 +1093,8 @@ impl App {
                     ));
                 }
                 if !windows && let Some(id) = self.request_window() {
+                    let look = self.browsers.get(&id).and_then(|b| b.quicklook);
+                    let front = self.bring_front(look.filter(|_| quicklook).unwrap_or(id));
                     return self.with_browser(id, |app, browser| {
                         let index = browser.pane().tabs.len();
                         browser.pane_mut().tabs.append(&mut tabs);
@@ -1085,12 +1104,10 @@ impl App {
                         }
                         let look = if quicklook && browser.quicklook.is_none() {
                             app.quicklook(id, browser)
-                        } else if let Some(look) = browser.quicklook.filter(|_| quicklook) {
-                            window::gain_focus(look)
                         } else {
                             Task::none()
                         };
-                        Task::batch([window::gain_focus(id), switch, look])
+                        Task::batch([front, switch, look])
                     });
                 }
                 let task = if windows {
@@ -1454,6 +1471,7 @@ impl App {
             Message::Modifiers(id, modifiers) => {
                 if let Some(browser) = self.browsers.get_mut(&id) {
                     browser.modifiers = modifiers;
+                    browser.field_ctrl &= modifiers.control();
                 }
             }
             Message::Key {
@@ -1482,6 +1500,7 @@ impl App {
                     for tab in browser.panes.iter_mut().flat_map(|pane| &mut pane.tabs) {
                         tab.player = None;
                     }
+                    Self::release_previews(self.settings.inspector, browser);
                 }
                 if self.browsers.is_empty() && self.looks.is_empty() && self.archives.is_empty() {
                     return iced::exit();
@@ -2118,19 +2137,21 @@ impl App {
             let Some(id) = target else {
                 return Task::none();
             };
+            let front = self.bring_front(id);
             let dropped = self.with_browser(id, |app, browser| {
                 let Some(destination) = local_destination(browser) else {
                     return app.unavailable_destination(browser);
                 };
                 app.drop_into(browser, paths, destination, keys)
             });
-            return Task::batch([dropped, window::gain_focus(id)]);
+            return Task::batch([dropped, front]);
         }
         if matches!(
             request,
             Request::Restore | Request::Settings | Request::Plugins
         ) && let Some(id) = self.request_window()
         {
+            let front = self.bring_front(id);
             let panel = match request {
                 Request::Settings => self.with_browser(id, |app, browser| {
                     app.action(id, browser, Action::Panel(PanelAction::Settings))
@@ -2140,7 +2161,7 @@ impl App {
                 }),
                 _ => Task::none(),
             };
-            return Task::batch([panel, window::gain_focus(id)]);
+            return Task::batch([panel, front]);
         }
         let (place, dialog) = match request {
             Request::Restore => (Place::Local(self.roots.home.clone()), None),
@@ -2182,9 +2203,10 @@ impl App {
             Request::Choose { ask, reply } => return self.open_chooser(*ask, reply),
         };
         if let Some(id) = self.request_window() {
+            let front = self.bring_front(id);
             return self.with_browser(id, |app, browser| {
                 Task::batch([
-                    window::gain_focus(id),
+                    front,
                     app.push_tab(id, browser, place, app.settings.default_mode),
                 ])
             });
@@ -2252,6 +2274,26 @@ impl App {
             .find(|&id| titles.contains(&self.title(id)))
     }
 
+    /// Fenêtre devant les autres, clavier et souris compris. `gain_focus` ne
+    /// fait rien sous Wayland : la demande passe par Hyprland. À appeler avant
+    /// de toucher à la fenêtre, reconnue à son titre actuel.
+    pub(super) fn bring_front(&self, id: window::Id) -> Task<Message> {
+        let focus = window::gain_focus(id);
+        let Some(address) = crate::hyprland::address_of(&self.title(id)) else {
+            return focus;
+        };
+        let front = Task::perform(
+            async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::hyprland::bring_front(&address);
+                })
+                .await;
+            },
+            |_| Message::Noop,
+        );
+        Task::batch([focus, front])
+    }
+
     fn target_window(&self) -> Option<window::Id> {
         // Une fenêtre de choix (MLG-597) ne reçoit pas les demandes d'ailleurs.
         let ordinary = |id: &window::Id| self.browsers.get(id).is_some_and(|b| b.chooser.is_none());
@@ -2275,6 +2317,7 @@ impl App {
             return Task::none();
         };
         let task = f(self, &mut browser);
+        Self::release_previews(self.settings.inspector, &mut browser);
         self.browsers.insert(id, browser);
         task
     }
@@ -2510,17 +2553,6 @@ impl App {
             }
         } else if entry.kind == Kind::Special {
             self.quicklook(id, browser)
-        } else if self.settings.quick_look_media
-            && target == OpenTarget::Current
-            && is_picture_or_video(&entry)
-        {
-            // Réglage « double clic sur une image ou une vidéo : Coup
-            // d'œil » (MLG-595) ; ouvert, il suit déjà l'élément choisi.
-            if browser.quicklook.is_some() {
-                Task::none()
-            } else {
-                self.quicklook(id, browser)
-            }
         } else if self.settings.plugins.archive && crate::archive::is_archive(&entry.path) {
             // Plugin Compression : une archive ouverte montre son contenu,
             // où l'on choisit quoi extraire et où (MLG-592) ; « Extraire
@@ -3219,6 +3251,43 @@ impl App {
         }
     }
 
+    /// Touches d'édition d'un champ ouvert par un raccourci dont Ctrl est
+    /// encore tenu ([`Browser::field_ctrl`]) : sans cela elles iraient aux
+    /// fichiers, et Ctrl+V en collerait dans le dossier. Le champ s'ouvre tout
+    /// sélectionné : le collage remplace son texte.
+    fn held_field_key(
+        &self,
+        id: window::Id,
+        browser: &Browser,
+        key: &Key,
+    ) -> Option<Task<Message>> {
+        let (name, value): (_, &str) = match &browser.path_input {
+            Some(path) => ("path", path),
+            None if browser.show_search => ("search", &browser.search_input),
+            None => return None,
+        };
+        let input: fn(String) -> NavAction = if name == "path" {
+            NavAction::PathInput
+        } else {
+            NavAction::SearchInput
+        };
+        let Key::Character(c) = key else {
+            return None;
+        };
+        let field = input_id(id, name);
+        Some(match c.to_lowercase().as_str() {
+            "a" => operation::select_all(field),
+            "c" => iced::clipboard::write(value.to_string()),
+            "v" => iced::clipboard::read()
+                .and_then(move |text| {
+                    let text = text.chars().filter(|c| !c.is_control()).collect();
+                    Task::done(Message::Act(id, Action::Nav(input(text))))
+                })
+                .chain(operation::move_cursor_to_end(field)),
+            _ => return None,
+        })
+    }
+
     fn key(
         &mut self,
         id: window::Id,
@@ -3285,6 +3354,12 @@ impl App {
             if captured {
                 return Task::none();
             }
+            if browser.field_ctrl
+                && modifiers.control()
+                && let Some(task) = app.held_field_key(id, browser, &key)
+            {
+                return task;
+            }
             if key == Key::Named(Named::Tab) && !modifiers.control() {
                 return if modifiers.shift() {
                     operation::focus_previous()
@@ -3322,7 +3397,17 @@ impl App {
                 return Task::none();
             }
             // Raccourcis du jeu choisi (MLG-559), puis le déplacement.
-            if let Some(command) = app.settings.keymap.resolve(&key, modifiers) {
+            // Dans un dialogue Ouvrir ou Enregistrer, Entrée valide toujours,
+            // même quand le jeu en fait « Renommer » (Finder, MLG-647).
+            let validate = browser.chooser.is_some()
+                && key == Key::Named(Named::Enter)
+                && modifiers.is_empty();
+            if let Some(command) = validate
+                .then_some(Command::Open)
+                .or_else(|| app.settings.keymap.resolve(&key, modifiers))
+            {
+                browser.field_ctrl =
+                    modifiers.control() && matches!(command, Command::EditPath | Command::Search);
                 let action = app.command_action(browser, command);
                 return app.action(id, browser, action);
             }
@@ -3672,9 +3757,7 @@ pub fn default_app<'a>(
     apps: &'a crate::apps::Catalog,
     path: &Path,
 ) -> Option<&'a crate::apps::DesktopApp> {
-    apps.for_mime(&crate::apps::mime_of(path, false))
-        .into_iter()
-        .find(|app| app.id != crate::desktop::APP_ID)
+    apps.default_for(&[crate::apps::mime_of(path, false)])
 }
 
 fn external(
@@ -3783,25 +3866,6 @@ pub fn palette_actions(
         .into_iter()
         .map(|(_, label, action)| (label, action))
         .collect()
-}
-
-/// Une image, ou une vidéo (pas un son) : ce que le Coup d'œil montre à la
-/// place de l'application par défaut (MLG-595).
-pub(crate) fn is_picture_or_video(entry: &Entry) -> bool {
-    match entry.kind {
-        Kind::Image => true,
-        Kind::Media => entry
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ogv"
-                )
-            }),
-        _ => false,
-    }
 }
 
 /// Inscrit des fichiers ouverts ou choisis dans la liste partagée des

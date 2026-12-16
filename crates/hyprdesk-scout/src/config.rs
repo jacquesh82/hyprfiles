@@ -102,11 +102,13 @@ pub struct Settings {
     /// Aperçu d'un binaire inconnu : son début en hexadécimal (MLG-463) ;
     /// sinon sa fiche seule.
     pub preview_hex: bool,
-    /// Double clic (ou Entrée) sur une image ou une vidéo : le Coup d'œil
-    /// plutôt que l'application par défaut (MLG-595).
-    pub quick_look_media: bool,
     pub file_manager_dbus: bool,
     pub default_mode: Mode,
+    /// Profil de comportement (MLG-647). Ses valeurs en vigueur sont
+    /// `keymap`, `default_mode` et `layout`.
+    pub behavior: crate::behavior::Profile,
+    /// Retouches des autres profils.
+    pub behavior_kept: crate::behavior::Kept,
     /// Colonnes de la vue Liste : visibles, ordre, largeurs (MLG-577).
     pub list_columns: crate::columns::ListColumns,
     /// Jeu de raccourcis clavier (MLG-559).
@@ -138,9 +140,10 @@ impl Default for Settings {
             text_size: 14.,
             restore_session: true,
             preview_hex: false,
-            quick_look_media: true,
             file_manager_dbus: false,
             default_mode: Mode::Icons,
+            behavior: crate::behavior::Profile::default(),
+            behavior_kept: crate::behavior::Kept::default(),
             list_columns: crate::columns::ListColumns::default(),
             keymap: crate::keymap::Keymap::Hyprfiles,
             layout: crate::layout::Layout::default(),
@@ -167,6 +170,7 @@ impl Settings {
         settings.icon_size = settings.icon_size.clamp(32., 128.);
         settings.text_size = settings.text_size.clamp(12., 22.);
         settings.layout.normalize();
+        settings.behavior_kept.normalize();
         settings.list_columns.normalize();
         let mut endpoints = std::collections::HashSet::new();
         settings.plugins.connections.retain_mut(|connection| {

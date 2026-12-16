@@ -5,8 +5,8 @@
 use crate::{
     app::{App, Message},
     browser::{
-        Action, Browser, Dialog, Drag, Menu, NavAction, Pane, PanelAction, PickAction, Tab,
-        TabAction, TextCommand,
+        Action, Browser, Dialog, Drag, Menu, NavAction, Pane, PanelAction, PeekAction, PickAction,
+        PrefAction, Tab, TabAction, TextCommand,
     },
     cli::Request,
     config::Roots,
@@ -79,6 +79,16 @@ impl Bench {
 
     fn modifiers(&mut self, modifiers: Modifiers) {
         let _ = self.app.update(Message::Modifiers(self.id, modifiers));
+    }
+
+    /// Touche qu'aucun champ n'a prise.
+    fn key(&mut self, key: &str, modifiers: Modifiers) {
+        let _ = self.app.update(Message::Key {
+            window: self.id,
+            key: iced::keyboard::Key::Character(key.into()),
+            modifiers,
+            captured: false,
+        });
     }
 
     fn browser(&self) -> &Browser {
@@ -387,6 +397,24 @@ fn escape_closes_the_dialog_first_then_clears_the_selection() {
     assert_eq!(bench.selected(), bench.names(&["a.txt"]));
     bench.act(Action::Panel(PanelAction::Dismiss));
     assert!(bench.selected().is_empty());
+}
+
+/// Ctrl tenu depuis Ctrl+L ou Ctrl+F : le champ, né après l'appui, laisse
+/// passer Ctrl+A et Ctrl+V. Elles ne doivent pas viser les fichiers (MLG-621).
+#[test]
+fn held_control_keeps_editing_keys_in_the_field_it_opened() {
+    for opener in ["l", "f"] {
+        let mut bench = Bench::new();
+        bench.modifiers(Modifiers::CTRL);
+        bench.key(opener, Modifiers::CTRL);
+        bench.key("a", Modifiers::CTRL);
+        assert!(bench.selected().is_empty(), "Ctrl+{opener}");
+        // Relâché puis repris hors du champ : Ctrl+A vise les fichiers.
+        bench.modifiers(Modifiers::empty());
+        bench.modifiers(Modifiers::CTRL);
+        bench.key("a", Modifiers::CTRL);
+        assert_eq!(bench.selected().len(), FILES.len() + 1, "Ctrl+{opener}");
+    }
 }
 
 #[test]
@@ -806,19 +834,159 @@ fn extraction_destination_expands_home_and_refuses_a_relative_path() {
     assert_eq!(destination_path("", home), None);
 }
 
-// MLG-595 : double clic sur une image ou une vidéo, le Coup d'œil ; un son
-// ou un document gardent leur application.
+// Le double clic lance l'application par défaut, image et vidéo comprises :
+// le Coup d'œil à sa place (MLG-595) rendait « Toujours utiliser » sans effet.
 #[test]
-fn quick_look_takes_pictures_and_videos_only() {
-    let bench = Bench::new();
-    let kind = |name: &str| {
-        let path = bench.folder.join(name);
-        std::fs::write(&path, b"x").unwrap();
-        crate::app::is_picture_or_video(&crate::fs::entry(path).unwrap())
+fn double_clicking_a_video_does_not_open_the_quick_look() {
+    let mut bench = Bench::new();
+    let film = bench.folder.join("film.mkv");
+    std::fs::write(&film, b"x").unwrap();
+    let entry = scout_fs::entry(film.clone()).unwrap();
+    let id = bench.id;
+    let browser = bench.app.browsers.get_mut(&id).unwrap();
+    browser.tab_mut().slot_mut().entries.push(entry);
+    let index = bench.index("film.mkv");
+    let (tab, slot) = (bench.browser().tab().id, bench.browser().tab().active);
+    bench.act(Action::Pick(PickAction::Entry {
+        tab,
+        slot,
+        index,
+        path: film,
+        open: true,
+        menu: false,
+    }));
+    assert!(bench.browser().quicklook.is_none());
+    // Espace l'ouvre toujours.
+    bench.act(Action::Peek(PeekAction::QuickLook));
+    assert!(bench.browser().quicklook.is_some());
+}
+
+// MLG-636 : un aperçu que plus rien ne montre est rendu.
+
+impl Bench {
+    /// Un aperçu chargé dans l'onglet, comme à la réponse du décodage.
+    fn previewed(&mut self) {
+        let path = self.folder.join("a.txt");
+        let browser = self.app.browsers.get_mut(&self.id).unwrap();
+        browser.tab_mut().preview = Some((path, Ok(crate::preview::Preview::Details)));
+    }
+
+    fn has_preview(&self) -> bool {
+        self.browser().tab().preview.is_some()
+    }
+}
+
+#[test]
+fn closing_the_quick_look_releases_the_preview() {
+    let mut bench = Bench::new();
+    bench.app.settings.inspector = false;
+    bench.click("a.txt");
+    bench.act(Action::Peek(PeekAction::QuickLook));
+    let look = bench.browser().quicklook.expect("Coup d'œil ouvert");
+    bench.previewed();
+    // Une action pendant qu'il est ouvert garde l'aperçu.
+    bench.act(Action::Tab(TabAction::Mode(Mode::List)));
+    assert!(
+        bench.has_preview(),
+        "gardé tant que le Coup d'œil est ouvert"
+    );
+    let _ = bench.app.update(Message::Closed(look));
+    assert!(bench.browser().quicklook.is_none());
+    assert!(!bench.has_preview(), "rendu à la fermeture");
+}
+
+#[test]
+fn the_preview_stays_while_the_inspector_or_the_view_shows_it() {
+    for (inspector, mode) in [
+        (true, Mode::List),
+        (false, Mode::Gallery),
+        (false, Mode::Columns),
+    ] {
+        let mut bench = Bench::new();
+        bench.app.settings.inspector = inspector;
+        bench.click("a.txt");
+        bench.act(Action::Peek(PeekAction::QuickLook));
+        let look = bench.browser().quicklook.expect("Coup d'œil ouvert");
+        let browser = bench.app.browsers.get_mut(&bench.id).unwrap();
+        browser.tab_mut().mode = mode;
+        bench.previewed();
+        let _ = bench.app.update(Message::Closed(look));
+        assert!(bench.has_preview(), "{inspector} {mode:?}");
+    }
+}
+
+#[test]
+fn closing_the_properties_releases_the_preview() {
+    let mut bench = Bench::new();
+    bench.app.settings.inspector = false;
+    bench.click("a.txt");
+    bench.act(Action::Panel(PanelAction::Properties));
+    bench.previewed();
+    bench.act(Action::Panel(PanelAction::Dismiss));
+    assert!(bench.browser().dialog.is_none());
+    assert!(!bench.has_preview());
+}
+
+/// MLG-647 : changer de profil change la vue sous les Réglages restés
+/// ouverts, les raccourcis et la disposition ; revenir rend les retouches.
+#[test]
+fn a_behavior_profile_changes_view_shortcuts_and_layout_at_once() {
+    use crate::{behavior::Profile, keymap::Keymap};
+    let mut bench = Bench::new();
+    bench.app.settings = crate::config::Settings::default();
+    bench.act(Action::Pref(PrefAction::Keymap(Keymap::Nautilus)));
+    bench.act(Action::Tab(TabAction::Mode(Mode::Icons)));
+    bench.act(Action::Panel(PanelAction::Settings));
+
+    bench.act(Action::Pref(PrefAction::Behavior(Profile::Windows)));
+    assert!(matches!(bench.browser().dialog, Some(Dialog::Settings)));
+    assert_eq!(bench.browser().tab().mode, Mode::List);
+    assert_eq!(bench.app.settings.keymap, Keymap::Explorer);
+    assert_eq!(bench.app.settings.layout, Profile::Windows.preset().layout);
+
+    bench.act(Action::Pref(PrefAction::Behavior(Profile::Hyprdesk)));
+    assert_eq!(bench.browser().tab().mode, Mode::Icons);
+    assert_eq!(bench.app.settings.keymap, Keymap::Nautilus);
+    bench.act(Action::Pref(PrefAction::BehaviorReset));
+    assert_eq!(bench.app.settings.keymap, Keymap::Hyprfiles);
+}
+
+/// Avec le jeu du Finder, Entrée renomme ; dans un dialogue Ouvrir, elle
+/// valide quand même (MLG-647).
+#[test]
+fn enter_renames_like_the_finder_but_never_in_a_file_dialog() {
+    use crate::{behavior::Profile, chooser::Chooser};
+    let mut bench = Bench::new();
+    bench.app.settings = crate::config::Settings::default();
+    bench.act(Action::Pref(PrefAction::Behavior(Profile::Macos)));
+    bench.click("b.txt");
+    let enter = |bench: &mut Bench| {
+        let _ = bench.app.update(Message::Key {
+            window: bench.id,
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
     };
-    assert!(bench.app.settings.quick_look_media);
-    assert!(kind("photo.JPG"));
-    assert!(kind("film.mkv"));
-    assert!(!kind("chanson.flac"));
-    assert!(!kind("notes.txt"));
+    enter(&mut bench);
+    assert!(matches!(
+        bench.browser().dialog,
+        Some(Dialog::Text {
+            command: TextCommand::Rename,
+            ..
+        })
+    ));
+    bench.act(Action::Panel(PanelAction::Dismiss));
+
+    let chooser = Chooser::new(hyprdesk_files::chooser::Ask::default(), None);
+    let id = bench.id;
+    bench.app.browsers.get_mut(&id).unwrap().chooser = Some(Box::new(chooser));
+    enter(&mut bench);
+    assert!(
+        !bench
+            .app
+            .browsers
+            .get(&id)
+            .is_some_and(|b| matches!(b.dialog, Some(Dialog::Text { .. })))
+    );
 }

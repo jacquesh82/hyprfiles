@@ -462,9 +462,6 @@ impl Lang {
             "Give the file a name" => "Donnez un nom au fichier",
             "This name is reserved" => "Ce nom est réservé",
             "This folder does not exist" => "Ce dossier n'existe pas",
-            "Double-click an image or a video: Quick Look" => {
-                "Double clic sur une image ou une vidéo : Coup d'œil"
-            }
             "uncompressed" => "décompressés",
             "Its names are encrypted: open it to give the password." => {
                 "Ses noms sont chiffrés : l'ouvrir pour donner le mot de passe."
@@ -505,6 +502,16 @@ impl Lang {
             "Sections" => "Sections",
             "hidden" => "masqué",
             "Default view" => "Vue par défaut",
+            "Behavior" => "Comportement",
+            "Restore this profile" => "Rétablir ce profil",
+            "With your changes" => "Avec vos retouches",
+            "Keys" => "Touches",
+            "View" => "Vue",
+            "at the top" => "en haut",
+            "at the bottom" => "en bas",
+            "The view, shortcuts and layout below belong to the chosen profile; each profile keeps its own." => {
+                "La vue, les raccourcis et la disposition ci-dessous sont ceux du profil choisi ; chaque profil garde les siens."
+            }
             "Keyboard shortcuts" => "Raccourcis clavier",
             "Explorer" => "Explorateur",
             "Fit" => "Ajuster",

@@ -203,12 +203,17 @@ impl Tab {
         self.clear_previews();
     }
 
-    pub fn clear_previews(&mut self) {
+    /// Rend l'aperçu et sa lecture, et abandonne celui qui se prépare.
+    pub fn clear_preview(&mut self) {
         self.preview = None;
         self.player = None;
         if let Some(cancel) = self.preview_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub fn clear_previews(&mut self) {
+        self.clear_preview();
         self.clear_occupancy();
         self.clear_checksums();
         self.thumbnail_range = 0..0;
@@ -379,6 +384,10 @@ pub struct Browser {
     pub path_pick: Option<usize>,
     pub search_input: String,
     pub show_search: bool,
+    /// Ctrl n'a pas été relâché depuis que Ctrl+L ou Ctrl+F a ouvert un
+    /// champ : né après l'appui, ce champ ignore que Ctrl est tenu et ne
+    /// prend ni Ctrl+V ni Ctrl+A (MLG-621).
+    pub field_ctrl: bool,
     pub status: Option<String>,
     pub quicklook: Option<window::Id>,
     pub sidebar_sections: [bool; 6],
@@ -460,6 +469,7 @@ impl Browser {
             path_pick: None,
             search_input: String::new(),
             show_search: false,
+            field_ctrl: false,
             status: None,
             quicklook: None,
             sidebar_sections: [true; 6],
@@ -838,6 +848,10 @@ pub enum TagAction {
 #[derive(Debug, Clone)]
 pub enum PrefAction {
     Appearance(crate::config::Appearance),
+    /// Profil de comportement (MLG-647).
+    Behavior(crate::behavior::Profile),
+    /// Rend les préréglages du profil en vigueur.
+    BehaviorReset,
     DefaultMode(Mode),
     Keymap(crate::keymap::Keymap),
     IconSize(f32),
@@ -846,7 +860,6 @@ pub enum PrefAction {
     InspectorWidth(f32),
     RestoreSession(bool),
     /// Double clic sur une image ou une vidéo : le Coup d'œil (MLG-595).
-    QuickLookMedia(bool),
     PreviewHex(bool),
 }
 
