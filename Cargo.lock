@@ -1659,6 +1659,8 @@ dependencies = [
 name = "hyprdesk-files"
 version = "0.1.0"
 dependencies = [
+ "freedesktop-icons",
+ "hyprdesk-theme-client",
  "serde",
  "serde_json",
  "tempfile",
@@ -1710,7 +1712,6 @@ name = "hyprdesk-scout"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "freedesktop-icons",
  "hyprdesk-dnd",
  "hyprdesk-files",
  "hyprdesk-keyring",
