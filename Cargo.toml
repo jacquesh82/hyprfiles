@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/hyprdesk-scout",
     "crates/hyprdesk-theme-client",
+    "crates/hyprdesk-partitions",
     "crates/hyprdesk-files",
     "crates/hyprdesk-keyring",
     "crates/hyprdesk-dnd",
