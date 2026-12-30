@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-line install of hyprfiles (public mirror of hyprdesk):
 #
-#   curl -fsSL https://raw.githubusercontent.com/jacquesh82/kinesis-scout/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/jacquesh82/kfiles/main/install.sh | bash
 #
 # Installs the latest release (archive checked against its sha256 sum) under
 # ~/.local; without a release for this machine, or with --from-source, builds
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 name=hyprfiles
-repo=jacquesh82/kinesis-scout
+repo=jacquesh82/kfiles
 package=hyprdesk-scout
 binary=kinesis-scout
 link=hyprfiles
