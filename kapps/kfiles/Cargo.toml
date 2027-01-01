@@ -14,24 +14,24 @@ path = "src/main.rs"
 
 [dependencies]
 # Hyprland ou Kinesis : la session, son hyprctl, le bureau qui tourne.
-hyprdesk-compositeur = { path = "../hyprdesk-compositeur" }
+hyprdesk-compositeur = { path = "../../crates/hyprdesk-compositeur" }
 chrono = "0.4"
-kthemes = { path = "../kthemes" }
+kthemes = { path = "../../crates/kthemes" }
 # Disques, formatage et partitions, communs avec HyprDisk (MLG-787).
-hyprdesk-partitions = { path = "../hyprdesk-partitions" }
+hyprdesk-partitions = { path = "../../crates/hyprdesk-partitions" }
 # Règles des objets fichiers communes avec le bureau hyprdesk (MLG-509).
-hyprdesk-files = { path = "../hyprdesk-files", features = ["theme"] }
+hyprdesk-files = { path = "../../crates/hyprdesk-files", features = ["theme"] }
 # Mots de passe des connexions réseau, dans le trousseau (MLG-447).
-hyprdesk-keyring = { path = "../hyprdesk-keyring" }
+hyprdesk-keyring = { path = "../../crates/hyprdesk-keyring" }
 # Glisser-déposer Wayland : vers les autres applications, et fichiers reçus
 # (MLG-561, MLG-562).
-hyprdesk-dnd = { path = "../hyprdesk-dnd" }
+hyprdesk-dnd = { path = "../../crates/hyprdesk-dnd" }
 # La copie d'iced_winit (vendor/) donne l'xdg_toplevel des fenêtres : les
 # fenêtres de choix du portail s'en servent pour être modales (MLG-600).
 iced_winit = "0.14"
 # Rendus du Coup d'œil de hyprdesk (MLG-463) : Office, pages web, sons et
 # vidéos, occupation des dossiers, caches ; ni iced_layershell ni le démon.
-hyprdesk-preview = { path = "../hyprdesk-preview" }
+hyprdesk-preview = { path = "../../crates/hyprdesk-preview" }
 iced = { version = "0.14", features = ["advanced", "image", "svg", "tokio", "markdown"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 libc = "0.2"

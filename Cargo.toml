@@ -4,7 +4,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/hyprdesk-scout",
+    "kapps/kfiles",
     "crates/hyprdesk-compositeur",
     "crates/kthemes",
     "crates/hyprdesk-partitions",
@@ -14,7 +14,7 @@ members = [
     "crates/hyprdesk-preview",
     "crates/hyprdesk-i18n",
 ]
-default-members = ["crates/hyprdesk-scout"]
+default-members = ["kapps/kfiles"]
 
 # Correctifs d'iced repris de hyprdesk (vendor/*/HYPRDESK.md).
 [patch.crates-io]

@@ -410,13 +410,15 @@ fn short(value: &str, limit: usize) -> String {
 
 fn file_icon<'a>(kind: Kind, edge: f32) -> El<'a> {
     let data: &'static [u8] = match kind {
-        Kind::Directory => include_bytes!("../../../hyprdesk-files/assets/folder.svg"),
-        Kind::Image => include_bytes!("../../../hyprdesk-files/assets/image.svg"),
-        Kind::Text => include_bytes!("../../../hyprdesk-files/assets/text.svg"),
-        Kind::Pdf => include_bytes!("../../../hyprdesk-files/assets/pdf.svg"),
-        Kind::Media => include_bytes!("../../../hyprdesk-files/assets/media.svg"),
-        Kind::Archive => include_bytes!("../../../hyprdesk-files/assets/archive.svg"),
-        Kind::Special | Kind::File => include_bytes!("../../../hyprdesk-files/assets/file.svg"),
+        Kind::Directory => include_bytes!("../../../../crates/hyprdesk-files/assets/folder.svg"),
+        Kind::Image => include_bytes!("../../../../crates/hyprdesk-files/assets/image.svg"),
+        Kind::Text => include_bytes!("../../../../crates/hyprdesk-files/assets/text.svg"),
+        Kind::Pdf => include_bytes!("../../../../crates/hyprdesk-files/assets/pdf.svg"),
+        Kind::Media => include_bytes!("../../../../crates/hyprdesk-files/assets/media.svg"),
+        Kind::Archive => include_bytes!("../../../../crates/hyprdesk-files/assets/archive.svg"),
+        Kind::Special | Kind::File => {
+            include_bytes!("../../../../crates/hyprdesk-files/assets/file.svg")
+        }
     };
     svg(svg::Handle::from_memory(data))
         .width(edge)
